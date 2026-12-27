@@ -487,11 +487,20 @@ class TestSkillMdContract:
         ):
             assert req in yaml_text, f"Missing required field in agents/openai.yaml: {req}"
 
-        # Verify byte-for-byte parity between references/outline-schema.json and feature contract schema
+        # Verify references/outline-schema.json v1.1.0 schema contract (+ local specs/ byte parity when present)
         ref_schema = REPO_ROOT / "references" / "outline-schema.json"
+        assert ref_schema.is_file()
+        raw_schema = ref_schema.read_bytes()
+        assert not raw_schema.startswith(b"\xef\xbb\xbf")
+        schema_data = json.loads(raw_schema.decode("utf-8"))
+        receipt_def = schema_data["$defs"]["VerificationReceipt"]
+        assert "content_integrity_valid" in receipt_def["required"]
+        assert "integrity_status" in receipt_def["required"]
+        for prop in ("content_integrity_valid", "integrity_status", "collapse_level_applied", "hierarchy_warnings"):
+            assert prop in receipt_def["properties"], f"Missing VerificationReceipt schema property: {prop}"
         contract_schema = REPO_ROOT / "specs" / "003-v110-ecosystem-upgrades" / "contracts" / "outline-schema.json"
-        assert ref_schema.is_file() and contract_schema.is_file()
-        assert ref_schema.read_bytes() == contract_schema.read_bytes()
+        if contract_schema.is_file():
+            assert raw_schema == contract_schema.read_bytes()
 
         # Verify pdf-edge-cases.md v1.1.0 guidance (FR-002, FR-009)
         edge_cases_md = (REPO_ROOT / "references" / "pdf-edge-cases.md").read_text(encoding="utf-8")
