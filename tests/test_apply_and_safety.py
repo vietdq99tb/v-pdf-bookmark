@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import unicodedata
@@ -836,6 +837,11 @@ class TestConvergenceSecurityAndContracts:
             encoding="utf-8",
         )
         for if_ex in ("overwrite", "suffix", "error"):
+            same_out_arg = (
+                str(pdf_fullscreen).upper()
+                if os.name == "nt"
+                else str(pdf_fullscreen.parent / "." / pdf_fullscreen.name)
+            )
             p_same = _run_cli(
                 "apply",
                 "--pdf",
@@ -843,7 +849,7 @@ class TestConvergenceSecurityAndContracts:
                 "--outline",
                 str(outline_u),
                 "--out",
-                str(pdf_fullscreen).upper(),
+                same_out_arg,
                 "--if-exists",
                 if_ex,
             )
@@ -952,13 +958,18 @@ class TestConvergenceSecurityAndContracts:
         assert p_bad_ose.returncode == 2
         assert json.loads(p_bad_ose.stdout)["error_code"] == "INVALID_INPUT"
 
-        # 4. Different path casing on Windows still matches source_pdf cleanly
+        # 4. Different path casing on Windows (or non-canonical dot segment on POSIX) still matches source_pdf cleanly
         outline_case = tmp_path / "outline_case.json"
+        source_pdf_variant = (
+            str(pdf_front_toc_roman).upper()
+            if os.name == "nt"
+            else str(pdf_front_toc_roman.parent / "." / pdf_front_toc_roman.name)
+        )
         outline_case.write_text(
             json.dumps(
                 {
                     "schema_version": "1.0",
-                    "source_pdf": str(pdf_front_toc_roman).upper(),
+                    "source_pdf": source_pdf_variant,
                     "source_sha256": _sha256(pdf_front_toc_roman).upper(),
                     "extraction_tier": "printed_toc",
                     "chunked": False,
