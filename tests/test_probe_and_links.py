@@ -458,7 +458,7 @@ class TestVisualTocCheckRoutingV101:
 
     def _make_heavy_hybrid_fake_ocr(self, tmp_path: Path, page_count: int = 32) -> Path:
         """Create a fast >30p hybrid_fake_ocr PDF using a tiny full-page stretched PNG + garbled hidden text."""
-        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 84), False)
         pix.set_rect(pix.irect, (255, 255, 255))
         png_bytes = pix.tobytes("png")
 
@@ -466,7 +466,7 @@ class TestVisualTocCheckRoutingV101:
         doc = pymupdf.open()
         for num in range(1, page_count + 1):
             pg = doc.new_page(width=595, height=842)
-            pg.insert_image(pg.rect, stream=png_bytes)
+            pg.insert_image(pg.rect, stream=png_bytes, keep_proportion=False)
             garbled = (
                 f"Chu'o'ng l\ufffd Di6u {num} \ufffd\ufffd\ue001\ue002 "
                 "M\ufffd\ufffd c l\ufffd c kh\ufffdng h\ufffdp l\ufffd " * 4
