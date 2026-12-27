@@ -18,6 +18,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_PS1 = REPO_ROOT / "scripts" / "install.ps1"
 SKILL_MD = REPO_ROOT / "SKILL.md"
+VN_PATTERNS_MD = REPO_ROOT / "references" / "vietnamese-patterns.md"
+GITIGNORE = REPO_ROOT / ".gitignore"
 
 
 def _find_powershell() -> str:
@@ -235,3 +237,205 @@ class TestSkillMdContract:
         assert "> 80" in text
         assert "<= 80" in text
         assert "đặt lại số trang về `1`" in text or "đặt lại trang về `1`" in text or "reset" in text.lower()
+
+    def test_v101_us1_visual_toc_routing_front_back_matter_and_verbatim_spelling_contracts(self) -> None:
+        """T006 (US1): Verify SKILL.md and references/vietnamese-patterns.md codify
+        visual_toc_check_required/next_action gate, dual-end 96 DPI grid discovery,
+        verified Level-1 Front/Back Matter supplementation vs row-level exclusion,
+        and verbatim source spelling preservation.
+        """
+        skill_raw = SKILL_MD.read_bytes()
+        patterns_raw = VN_PATTERNS_MD.read_bytes()
+        assert not skill_raw.startswith(b"\xef\xbb\xbf")
+        assert not patterns_raw.startswith(b"\xef\xbb\xbf")
+
+        skill_text = skill_raw.decode("utf-8")
+        patterns_text = patterns_raw.decode("utf-8")
+
+        # 1. Explicit visual_toc_check_required & next_action pre-check gate in SKILL.md
+        assert "visual_toc_check_required" in skill_text
+        assert "render_grid_check_visual_toc_before_ocr" in skill_text
+        assert "next_action" in skill_text
+        gate_idx = skill_text.find("visual_toc_check_required")
+        tier_branch_idx = skill_text.find("1. **Tier 1 (`link_goto`)**")
+        assert gate_idx != -1 and tier_branch_idx != -1 and gate_idx < tier_branch_idx, (
+            "SKILL.md must check visual_toc_check_required before branching on recommended_tier"
+        )
+
+        # 2. Dual-end 1-12 and N-11..N 96 DPI grid discovery with dual purpose explained
+        assert "1-12" in skill_text
+        assert "N-11..N" in skill_text
+        assert "96 DPI" in skill_text or "--dpi 96" in skill_text
+        assert "Phụ lục" in skill_text and "Tài liệu tham khảo" in skill_text
+        assert "Lời giới thiệu" in skill_text and "Danh mục chữ viết tắt" in skill_text
+        assert "Danh mục bảng" in skill_text and "Danh mục hình" in skill_text
+
+        # 3. Verified Level-1 Front/Back Matter supplementation vs row-level exclusion
+        for doc_text, name in ((skill_text, "SKILL.md"), (patterns_text, "vietnamese-patterns.md")):
+            assert "Lời giới thiệu" in doc_text, f"{name} missing Lời giới thiệu"
+            assert "Lời nói đầu" in doc_text, f"{name} missing Lời nói đầu"
+            assert "Danh mục chữ viết tắt" in doc_text, f"{name} missing Danh mục chữ viết tắt"
+            assert "Danh mục bảng" in doc_text, f"{name} missing Danh mục bảng"
+            assert "Danh mục hình" in doc_text, f"{name} missing Danh mục hình"
+            assert "Phụ lục" in doc_text, f"{name} missing Phụ lục"
+            assert "Tài liệu tham khảo" in doc_text, f"{name} missing Tài liệu tham khảo"
+            assert "Cấp 1" in doc_text or "Level 1" in doc_text, f"{name} missing Level 1 target rule"
+            assert "Bảng 1.1" in doc_text or "Hình 1.1" in doc_text, (
+                f"{name} must distinguish row-level table/figure exclusion from 1 Level-1 node"
+            )
+            assert "trùng" in doc_text.lower(), f"{name} missing non-duplication invariant"
+            assert "suy đoán" in doc_text.lower() or "đoán mù" in doc_text.lower(), (
+                f"{name} missing direct page verification / no-guessing invariant"
+            )
+
+        # English front/back equivalents in references/vietnamese-patterns.md
+        for en_term in (
+            "Preface",
+            "Foreword",
+            "Table of Contents",
+            "List of Abbreviations",
+            "List of Tables",
+            "List of Figures",
+            "Appendix",
+            "References",
+            "Bibliography",
+        ):
+            assert en_term in patterns_text, f"vietnamese-patterns.md missing EN equivalent: {en_term}"
+
+        # 4. Verbatim source spelling preservation policy in both files
+        for doc_text, name in ((skill_text, "SKILL.md"), (patterns_text, "vietnamese-patterns.md")):
+            assert "Biochemie" in doc_text, f"{name} missing verbatim spelling example (Biochemie)"
+            assert "nguyên văn" in doc_text.lower() or "nguyên bản" in doc_text.lower(), (
+                f"{name} missing verbatim spelling rule"
+            )
+            assert "180 DPI" in doc_text, f"{name} missing >=180 DPI visual misread correction exception"
+
+    def test_v101_us2_utf8_json_reading_contract_and_powershell_roundtrip(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        """T011 (US2 / QA-001): Verify SKILL.md Section 2 & Section 3 Step 1 mandate
+        read_file or Get-Content -LiteralPath ... -Encoding UTF8 -Raw (forbidding bare Get-Content
+        on Windows PowerShell 5.1) and verify zero mojibake reading a Vietnamese probe.json.
+        """
+        import os
+        import unicodedata
+
+        text = SKILL_MD.read_text(encoding="utf-8")
+
+        # Extract Section 2 and Section 3 Step 1 slices to confirm placement in BOTH locations
+        sec2_start = text.find("## 2.")
+        sec3_start = text.find("## 3.")
+        step1_start = text.find("### Bước 1")
+        step2_start = text.find("### Bước 2")
+        assert sec2_start != -1 and sec3_start != -1 and sec2_start < sec3_start
+        assert step1_start != -1 and step2_start != -1 and step1_start < step2_start
+
+        sec2_text = text[sec2_start:sec3_start]
+        step1_text = text[step1_start:step2_start]
+
+        for section_name, section_body in (("Section 2", sec2_text), ("Section 3 Step 1", step1_text)):
+            assert "read_file" in section_body, f"{section_name} must mandate read_file"
+            assert "Get-Content -LiteralPath" in section_body, (
+                f"{section_name} must show Get-Content -LiteralPath"
+            )
+            assert "-Encoding UTF8" in section_body and "-Raw" in section_body, (
+                f"{section_name} must require -Encoding UTF8 -Raw"
+            )
+
+        assert "PowerShell 5.1" in sec2_text or "PowerShell 5.1" in step1_text
+        assert "mojibake" in text.lower()
+        assert "CẤM" in sec2_text or "cấm" in sec2_text.lower()
+
+        # Generate a real probe.json for a Vietnamese-named PDF inside a [Bracketed] Vietnamese directory
+        vn_dir = tmp_path / "Tài liệu [Kiểm thử Tiếng Việt]"
+        vn_dir.mkdir(parents=True, exist_ok=True)
+        vn_pdf = vn_dir / "Giáo trình Dinh dưỡng [Bản chuẩn].pdf"
+        shutil.copy2(pdf_front_toc_roman, vn_pdf)
+
+        probe_json = vn_dir / "probe_tiếng_việt.json"
+        cli = REPO_ROOT / "scripts" / "vpdf_bookmark.py"
+        p_probe = subprocess.run(
+            [sys.executable, str(cli), "probe", "--pdf", str(vn_pdf), "--out", str(probe_json)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert p_probe.returncode == 0, p_probe.stderr + p_probe.stdout
+
+        # Probe output MUST be UTF-8 without BOM and preserve 100% NFC Vietnamese diacritics
+        raw_bytes = probe_json.read_bytes()
+        assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+        py_data = json.loads(raw_bytes.decode("utf-8"))
+        assert "Giáo trình Dinh dưỡng [Bản chuẩn].pdf" in py_data["source_pdf"]
+        py_titles = [ln["text"] for ln in py_data["printed_toc_tier2"]["lines"]]
+        assert any("Lời nói đầu" in t for t in py_titles)
+        assert any("Chương 1: Tổng quan về Kiến trúc" in t for t in py_titles)
+
+        # Real PowerShell UTF-8 reading round-trip (prefer Windows PowerShell 5.1 when present; skip gracefully if no PS)
+        ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps_exe:
+            return
+
+        env = dict(os.environ)
+        env["VPDF_UTF8_PROBE_JSON"] = str(probe_json)
+        ps_cmd = (
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "Get-Content -LiteralPath $env:VPDF_UTF8_PROBE_JSON -Encoding UTF8 -Raw"
+        )
+        p_ps = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=False,
+        )
+        assert p_ps.returncode == 0, f"PS STDERR:\n{p_ps.stderr}\nSTDOUT:\n{p_ps.stdout}"
+        ps_data = json.loads(p_ps.stdout)
+        assert ps_data["source_pdf"] == py_data["source_pdf"]
+        assert "Giáo trình Dinh dưỡng [Bản chuẩn].pdf" in ps_data["source_pdf"]
+        ps_titles = [ln["text"] for ln in ps_data["printed_toc_tier2"]["lines"]]
+        assert ps_titles == py_titles
+        for t in ps_titles:
+            assert unicodedata.is_normalized("NFC", t)
+            assert "\ufffd" not in t
+            assert "Æ°" not in t and "Ã¡" not in t
+
+    def test_v101_us3_gitignore_excludes_qa_sessions_while_preserving_local_files(self) -> None:
+        """T014 (US3 / FR-009): Verify .gitignore excludes qa_sessions/ from public tracking
+        while preserving local QA session logs on disk."""
+        assert GITIGNORE.is_file(), ".gitignore must exist at repository root"
+        raw = GITIGNORE.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), ".gitignore must be UTF-8 without BOM"
+        lines = [ln.strip() for ln in raw.decode("utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        assert "qa_sessions/" in lines, ".gitignore must contain qa_sessions/ exclusion entry"
+
+        git_exe = shutil.which("git")
+        if git_exe and (REPO_ROOT / ".git").exists():
+            p_ign = subprocess.run(
+                [git_exe, "check-ignore", "-v", "qa_sessions/2026-12-27_session-01.md"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert p_ign.returncode == 0, f"qa_sessions/ must be ignored by git: {p_ign.stderr}"
+            assert "qa_sessions/" in p_ign.stdout
+
+            p_tracked = subprocess.run(
+                [git_exe, "ls-files", "qa_sessions"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            assert p_tracked.returncode == 0
+            assert p_tracked.stdout.strip() == "", f"qa_sessions/ must have 0 tracked files, got: {p_tracked.stdout}"
+
+        # When local qa_sessions/ exists on developer machine, ensure files are preserved untouched
+        local_qa = REPO_ROOT / "qa_sessions"
+        if local_qa.is_dir():
+            assert any(local_qa.iterdir()), "Local qa_sessions/ directory should retain its QA logs on disk"

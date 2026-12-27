@@ -21,6 +21,17 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_vpdf_temp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolate every test's V-PDF Bookmark temporary session workspace inside tmp_path.
+
+    Guarantees 0 directories leak into the host user's %TEMP%\\v-pdf-bookmark\\ during pytest runs.
+    """
+    isolated_root = tmp_path / "_vpdf_temp"
+    monkeypatch.setenv("VPDF_TEMP_DIR", str(isolated_root))
+    return isolated_root
+
+
 def _find_vn_font_files() -> tuple[str | None, str | None]:
     """Locate system TrueType fonts supporting Vietnamese Unicode glyphs."""
     windir = Path(os.environ.get("WINDIR", r"C:\Windows"))

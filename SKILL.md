@@ -16,9 +16,10 @@ Skill này kết hợp **CLI Python xác định (`scripts/vpdf_bookmark.py`, d�
 
 1. **Gọi lệnh Python**: Luôn dùng `python "<skill_dir>\scripts\vpdf_bookmark.py" ...` trước (tận dụng `pymupdf` đã cài ngoại tuyến; **luôn dùng `python`, tuyệt đối không dùng bí danh lỗi thời trên Windows**, luôn dùng `import pymupdf`). Chỉ dự phòng `uv run "<skill_dir>\scripts\vpdf_bookmark.py" ...` nếu máy thiếu `pymupdf`.
 2. **Đường dẫn an toàn (`-LiteralPath`)**: Mọi lệnh PowerShell thao tác đường dẫn có khoảng trắng, dấu tiếng Việt hoặc cặp ngoặc vuông `[Skill]` **bắt buộc dùng `-LiteralPath`** (`Test-Path -LiteralPath`, `Copy-Item -LiteralPath`, `Get-ChildItem -LiteralPath`).
-3. **Cách ly tệp tạm (`%TEMP%`) & Dọn gọn sau `PASS`**: Mọi tệp trung gian (`probe.json`, `anchors.json`, `calibration.json`, `outline.json`, `chunks\*.json`, `renders\*.png`, `renders_single\*.png`) **BẮT BUỘC lưu dưới `%TEMP%\v-pdf-bookmark\<sha256_8>\`** (hoặc thư mục tạm `%TEMP%\v-pdf-bookmark\job_*\` trước khi có mã băm) — tuyệt đối 0 tệp rác trong thư mục chứa PDF của người dùng. Ngay sau khi `apply` trả `VerificationReceipt.status == "PASS"`, lệnh `vpdf_bookmark.py apply` tự động dọn sạch ảnh PNG kết xuất và các tệp trung gian tạm dưới `%TEMP%\v-pdf-bookmark\` đồng thời giữ lại `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` phục vụ tinh chỉnh 1 lượt tiếp theo.
-4. **Bảo mật mật khẩu**: Nếu tệp có khóa mật khẩu mở, chỉ đọc mật khẩu tạm trong phiên qua `$env:VPDF_PASSWORD = '<pw>'` kèm `--password-env VPDF_PASSWORD`, xóa ngay biến môi trường sau khi chạy và **không bao giờ lưu đĩa hay in mật khẩu ra khung chat/log**.
-5. **Tài liệu tham chiếu chi tiết** *(chỉ đọc khi cần xử lý tình huống chuyên sâu)*:
+3. **Đọc tệp JSON trung gian chuẩn UTF-8 trên Windows PowerShell 5.1**: Mọi tệp JSON trao đổi (`probe.json`, `anchors.json`, `calibration.json`, `outline.json`, `chunks\*.json`) do `vpdf_bookmark.py` ghi theo chuẩn UTF-8 không BOM. Khi cần đọc nội dung các tệp này, **BẮT BUỘC** dùng công cụ `read_file` hoặc lệnh PowerShell tường minh `Get-Content -LiteralPath "<path\to\file.json>" -Encoding UTF8 -Raw`. **CẤM** gọi `Get-Content` thiếu `-Encoding UTF8` trên Windows PowerShell 5.1 (tránh vỡ dấu tiếng Việt / mojibake do mặc định ANSI/Windows-1252).
+4. **Cách ly tệp tạm (`%TEMP%`) & Dọn gọn sau `PASS`**: Mọi tệp trung gian (`probe.json`, `anchors.json`, `calibration.json`, `outline.json`, `chunks\*.json`, `renders\*.png`, `renders_single\*.png`) **BẮT BUỘC lưu dưới `%TEMP%\v-pdf-bookmark\<sha256_8>\`** (hoặc thư mục tạm `%TEMP%\v-pdf-bookmark\job_*\` trước khi có mã băm) — tuyệt đối 0 tệp rác trong thư mục chứa PDF của người dùng. Ngay sau khi `apply` trả `VerificationReceipt.status == "PASS"`, lệnh `vpdf_bookmark.py apply` tự động dọn sạch ảnh PNG kết xuất và các tệp trung gian tạm dưới `%TEMP%\v-pdf-bookmark\`, tự động tỉa các thư mục phiên `<sha256_8>` cũ quá `14` ngày hoặc vượt quá `20` phiên gần nhất (và thư mục `job_*` bỏ rơi cũ hơn `1` giờ), đồng thời luôn giữ lại `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` phục vụ tinh chỉnh 1 lượt tiếp theo.
+5. **Bảo mật mật khẩu**: Nếu tệp có khóa mật khẩu mở, chỉ đọc mật khẩu tạm trong phiên qua `$env:VPDF_PASSWORD = '<pw>'` kèm `--password-env VPDF_PASSWORD`, xóa ngay biến môi trường sau khi chạy và **không bao giờ lưu đĩa hay in mật khẩu ra khung chat/log**.
+6. **Tài liệu tham chiếu chi tiết** *(chỉ đọc khi cần xử lý tình huống chuyên sâu)*:
    - Quy tắc cấp bậc VN/EN, Mục lục vs Chỉ mục và ngân sách ~250 nút pháp luật: `references/vietnamese-patterns.md`
    - Sổ tay lệch trang, 2-up, font cũ `TCVN3`/`VNI-Windows`, `/Sig` 3 lớp, `WinError 32`: `references/pdf-edge-cases.md`
    - Lược đồ JSON `BookmarkOutlineDocument` & `VerificationReceipt`: `references/outline-schema.json`
@@ -37,13 +38,15 @@ python "<skill_dir>\scripts\vpdf_bookmark.py" probe `
   --out (Join-Path -Path $tmpJob -ChildPath "probe.json")
 ```
 
-Kiểm tra ngay mã thoát & `probe.json`:
+Kiểm tra ngay mã thoát & đọc `probe.json` bằng `read_file` hoặc `Get-Content -LiteralPath "<path\to\probe.json>" -Encoding UTF8 -Raw` *(cấm dùng `Get-Content` thiếu `-Encoding UTF8` trên Windows PowerShell 5.1 để tránh mojibake tiếng Việt)*:
 - **Exit Code `2` (`INVALID_INPUT`)**: Tệp thiếu/rỗng/hỏng/không phải `%PDF-` → dừng sạch và báo lỗi rõ bằng tiếng Việt.
 - **Exit Code `3` (`AUTH_OR_PERMISSION_BLOCKED`)**: Tệp khóa mật khẩu mở → hỏi mật khẩu tạm trong phiên (không lưu/log) rồi chạy lại với `--password-env VPDF_PASSWORD`. Nếu `encryption_audit.can_modify == false` (khóa quyền sửa), báo rõ và chỉ xuất bản sao khi người dùng xác nhận (`--allow-unlock-copy`).
 - **`signature_audit.has_signature == true` (Exit Code `4`)**: Dừng cứng, hiển thị Mẫu cảnh báo Chữ ký số ở Mục 6; chỉ truyền `--allow-signed` để xuất **bản sao** sau khi người dùng xác nhận tường minh. **Cấm tuyệt đối `--in-place` trên tệp có chữ ký số.**
 - **`existing_toc.status in ("healthy", "flat")`**: Nếu người dùng **không** yêu cầu tường minh *"làm lại bookmark"*, tạm dừng, tóm tắt cây hiện có và hỏi chọn: giữ nguyên, chuẩn hóa/bổ sung (`--mode merge`/`append`), hay tạo mới hoàn toàn (`--mode replace`).
 
-### Bước 2 — Rẽ nhánh theo `recommended_tier`
+### Bước 2 — Kiểm tra Cổng Trực quan & Rẽ nhánh theo `recommended_tier`
+
+- **Cổng kiểm tra bắt buộc trước khi rẽ nhánh `recommended_tier`**: Kiểm tra ngay **`visual_toc_check_required == true`** (hoặc **`next_action == "render_grid_check_visual_toc_before_ocr"`**) trong JSON `stdout` / `probe.json`. Khi `visual_toc_check_required == true`, **BẮT BUỘC** đi thẳng vào **Mục 3 bên dưới (Bước 3a — quét lưới trực quan `96 DPI`)** bất kể `recommended_tier` đang là `"scanned_short"` hay `"scanned_heavy_opt_in_ocr"`. Chỉ khi `visual_toc_check_required == false` (`next_action == "follow_recommended_tier"`) mới rẽ thẳng theo `recommended_tier`.
 
 1. **Tier 1 (`link_goto`)**:
    - Đọc `toc_links_tier1.entries` (đã qua bộ lọc loại lỗi Word/WPS trỏ cùng trang 1 hoặc không đơn điệu).
@@ -58,14 +61,23 @@ Kiểm tra ngay mã thoát & `probe.json`:
        --out (Join-Path -Path $tmpJob -ChildPath "calibration.json")
      ```
    - Ánh xạ toàn bộ số trang in sang trang vật lý theo `segments` (`constant`, `roman`, `spread_2up`, `piecewise_reset`); gắn `warning` cho mọi mục có độ lệch bất thường.
-3. **Kiểm tra Mục lục trực quan cho PDF scan / OCR ẩn hỏng (`text_health.classification in ("scanned_image_only", "hybrid_fake_ocr")`) — BẮT BUỘC chạy trước cổng dừng Tier 4 / OCR**:
-   - **Lưu ý định tuyến quan trọng**: Vì `probe` chỉ đọc được lớp chữ (không có thị giác), với PDF scan có Mục lục ở đầu/cuối sách, `probe.json` ban đầu vẫn trả `text_health.classification` là `"scanned_image_only"` hoặc `"hybrid_fake_ocr"` và `recommended_tier` là `"scanned_short"` hoặc `"scanned_heavy_opt_in_ocr"`. **KHÔNG được nhảy thẳng vào Mẫu dừng hỏi OCR Tier 4 khi chưa kiểm tra tìm Mục lục trực quan.**
-   - **Bước 3a *(định vị trang Mục lục trực quan)***: LUÔN chạy `render-pages --mode grid --dpi 96` cho các trang ứng viên vùng đầu (`1-12`) và vùng cuối (`N-11..N`) để tìm xem có trang `MỤC LỤC` in rõ nét hay không (tránh nhầm `CHỈ MỤC / INDEX`):
+   - **Bổ sung Phần Đầu/Cuối sách Cấp 1 có kiểm chứng & Bảo toàn chính tả gốc**:
+     - Tách bạch rõ **loại trừ parse dòng con** (không trích từng dòng `Bảng 1.1`, `Hình 1.1`, từng dòng tài liệu tham khảo hay từ khóa `Chỉ mục` thành nút con) với **tự động bổ sung đúng 1 nút Cấp 1** cho từng phần độc lập lớn ở Đầu sách (`Lời giới thiệu`, `Lời nói đầu`, `Mục lục`, `Danh mục chữ viết tắt`, `Danh mục bảng`, `Danh mục hình`) và Cuối sách (`Phụ lục` / `PHỤ LỤC 1..K`, `Tài liệu tham khảo`) bị bỏ sót ngoài bảng `MỤC LỤC` in. Chỉ bổ sung khi trang mở đầu vật lý được **xác nhận trực tiếp** trong lớp chữ đã khảo sát, đặt đúng thứ tự trang vật lý, **không tạo trùng** nếu mục đã có trong bảng `MỤC LỤC`, và **tuyệt đối không suy đoán** số trang chưa kiểm chứng.
+     - **Bảo toàn nguyên văn chính tả nguồn**: Giữ nguyên chính tả và thuật ngữ nguyên bản tài liệu in (ví dụ `Biochemie`, không tự ý biên tập sang `Biochemical`); chỉ chuẩn hóa Unicode NFC, gộp khoảng trắng, xóa chấm dẫn/số trang thừa; chỉ sửa ký tự khi đối chiếu ảnh độ nét cao (`>= 180 DPI`) chứng minh AI đọc nhầm nét chữ hoặc khi người dùng yêu cầu sửa tường minh (`references/vietnamese-patterns.md`).
+3. **Kiểm tra Mục lục trực quan cho PDF scan / OCR ẩn hỏng (`visual_toc_check_required == true` / `next_action == "render_grid_check_visual_toc_before_ocr"` / `text_health.classification in ("scanned_image_only", "hybrid_fake_ocr")`) — BẮT BUỘC chạy trước cổng dừng Tier 4 / OCR**:
+   - **Lưu ý định tuyến quan trọng**: Vì `probe` chỉ đọc được lớp chữ (không có thị giác), với PDF scan có Mục lục ở đầu/cuối sách, `probe.json` ban đầu vẫn trả `text_health.classification` là `"scanned_image_only"` hoặc `"hybrid_fake_ocr"`, giữ nguyên `recommended_tier` (`"scanned_short"` hoặc `"scanned_heavy_opt_in_ocr"`) để tương thích ngược, đồng thời phát tín hiệu `visual_toc_check_required: true` và `next_action: "render_grid_check_visual_toc_before_ocr"`. **KHÔNG được nhảy thẳng vào Mẫu dừng hỏi OCR Tier 4 khi chưa hoàn tất Bước 3a.**
+   - **Bước 3a *(quét lưới `96 DPI` cả hai đầu — vai trò kép)***: LUÔN chạy `render-pages --mode grid --dpi 96` trên **cả hai vùng** đầu (`1-12`) và cuối (`N-11..N`, giới hạn không trùng vùng đầu khi tệp `<= 24` trang) vì **2 mục đích đồng thời**: *(1)* phát hiện trang `MỤC LỤC` in dù đặt ở đầu hay cuối sách (tránh nhầm `CHỈ MỤC / INDEX`), và *(2)* phát hiện trang mở đầu thực tế của các phần Đầu sách (`Lời giới thiệu`, `Lời nói đầu`, `Mục lục`, `Danh mục chữ viết tắt`, `Danh mục bảng`, `Danh mục hình`) và Cuối sách (`Phụ lục` / `PHỤ LỤC 1..K`, `Tài liệu tham khảo`) thường không được ghi trong bảng `MỤC LỤC` in:
      ```powershell
      python "<skill_dir>\scripts\vpdf_bookmark.py" render-pages `
        --pdf "<path\to\input.pdf>" `
        --pages "1-12" `
-       --out-dir (Join-Path -Path $tmpJob -ChildPath "renders_grid") `
+       --out-dir (Join-Path -Path $tmpJob -ChildPath "renders_grid_front") `
+       --mode grid --dpi 96
+     # Nếu page_count > 12, quét tiếp vùng cuối N-11..N (không trùng vùng đầu):
+     python "<skill_dir>\scripts\vpdf_bookmark.py" render-pages `
+       --pdf "<path\to\input.pdf>" `
+       --pages "<max(13, N-11)>-<N>" `
+       --out-dir (Join-Path -Path $tmpJob -ChildPath "renders_grid_back") `
        --mode grid --dpi 96
      ```
    - **Bước 3b *(nếu thấy trang `MỤC LỤC` → nhánh Tier 2 trực quan `vision_toc`)***: **BẮT BUỘC** kết xuất lại từng trang Mục lục bằng chế độ đơn trang độ nét cao (`>= 180 DPI`) trước khi AI đọc dấu chồng tiếng Việt và số trang in:
@@ -76,6 +88,7 @@ Kiểm tra ngay mã thoát & `probe.json`:
        --out-dir (Join-Path -Path $tmpJob -ChildPath "renders_single") `
        --mode single --dpi 180
      ```
+     - Áp dụng đồng nhất quy tắc bổ sung **đúng 1 nút Cấp 1** cho các phần Đầu/Cuối sách độc lập (`Lời giới thiệu`, `Lời nói đầu`, `Mục lục`, `Danh mục chữ viết tắt`, `Danh mục bảng`, `Danh mục hình`, `Phụ lục` / `PHỤ LỤC 1..K`, `Tài liệu tham khảo`) đã nhìn thấy và **xác nhận trực tiếp** trang mở đầu trên ảnh lưới/đơn trang (đặt đúng thứ tự trang vật lý, không trùng với bảng `MỤC LỤC`, không tách từng dòng `Bảng 1.1`/`Hình 1.1`/từ khóa chỉ mục thành nút con, không suy đoán số trang ngoài vùng đã kiểm chứng), và **giữ nguyên chính tả nguyên văn** bản in gốc (vd. `Biochemie`; chỉ sửa ký tự khi đối chiếu ảnh `>= 180 DPI` chứng minh AI đọc nhầm nét chữ hoặc khi người dùng yêu cầu).
    - **Bước 3c *(đối chiếu điểm mốc trực quan cho `vision_toc`)***: Với PDF thuần ảnh (`scanned_image_only`) hoặc lớp chữ hỏng (`hybrid_fake_ocr`), **không dùng `verify-anchors`** (vì lệnh đó chỉ đọc lớp chữ PDF và sẽ không khớp được trên ảnh thuần); thay vào đó chọn tối thiểu **3 trang mốc phân bổ đầu–giữa–cuối**, kết xuất đơn trang qua `render-pages --mode single --dpi 180` và kiểm chứng trực quan tiêu đề + số trang in trên từng ảnh trang mốc để khóa độ lệch trang và tính đơn điệu (`>= 90%` khớp mốc, `>= 95%` đơn điệu, `0` bất thường). *(Chỉ dùng `verify-anchors` khi tệp thực sự có lớp chữ đọc được.)* **Chỉ sau khi bước đối chiếu trực quan `>= 3` trang mốc đạt ngưỡng Mục 4 thì `vision_toc` mới được mở khóa cổng 1-shot.**
 4. **Tier 3 (`body_headings`) & Tài liệu dài hoặc ghép nhiều văn bản đặt lại số trang về `1` (`chunk_plan != null` — áp dụng cho cả tài liệu `> 80` trang không có Mục lục xác thực lẫn tài liệu ghép `<= 80` trang phát hiện đặt lại số trang về `1`)**:
    - Khi `chunk_plan != null` (tự động sinh cửa sổ `60` trang gối `3` trang cho tài liệu `> 80` trang, hoặc chia cửa sổ gối biên `3` trang quanh điểm đặt lại số trang về `1` cho tài liệu ghép `<= 80` trang): chạy tuần tự `probe --pages "<start>-<end>"` cho từng phân đoạn trong `chunk_plan` rồi hợp nhất bằng `stitch-chunks` *(truyền thêm `--password-env VPDF_PASSWORD` nếu tệp có mật khẩu mở)*:
@@ -149,7 +162,7 @@ python "<skill_dir>\scripts\vpdf_bookmark.py" apply `
   --outline (Join-Path -Path $tmpJob -ChildPath "outline.json")
 ```
 - **Chỉ bàn giao khi `VerificationReceipt.status == "PASS"`** (`exit_code == 0`, `page_count_before == page_count_after`, `actual_bookmark_count == expected_bookmark_count`, `nfc_clean == true`, `bounds_valid == true`, `zoom_inherit_valid == true`). Nếu `Exit Code 6`, báo lỗi chi tiết và không bàn giao tệp lỗi.
-- **Dọn tệp tạm sau `PASS` (`FR-020`)**: Khi `apply` trả `PASS`, CLI tự động dọn sạch ảnh PNG đã kết xuất (`renders/`, `renders_single/`) và các tệp trung gian (`probe.json`, `anchors.json`, `calibration.json`, `chunks/`, thư mục tạm `job_*`) dưới `%TEMP%\v-pdf-bookmark\`, chỉ giữ lại `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` cho tinh chỉnh 1 lượt tiếp theo. Nếu người dùng hủy giữa chừng hoặc Agent có tạo thư mục tạm phụ khác dưới `%TEMP%\v-pdf-bookmark\`, dọn sạch bằng `Remove-Item -LiteralPath <dir> -Recurse -Force`.
+- **Dọn tệp tạm sau `PASS` (`FR-020` / `FR-007`)**: Khi `apply` trả `PASS`, CLI tự động dọn sạch ảnh PNG đã kết xuất (`renders/`, `renders_single/`) và các tệp trung gian (`probe.json`, `anchors.json`, `calibration.json`, `chunks/`, thư mục tạm `job_*`) dưới `%TEMP%\v-pdf-bookmark\`, tự động tỉa các phiên `<sha256_8>` cũ quá `14` ngày hoặc vượt quá `20` phiên gần nhất (và thư mục `job_*` bỏ rơi cũ hơn `1` giờ, bảo vệ tác vụ song song `< 1` giờ), đồng thời luôn giữ lại `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` cho tinh chỉnh 1 lượt tiếp theo. Nếu người dùng hủy giữa chừng hoặc Agent có tạo thư mục tạm phụ khác dưới `%TEMP%\v-pdf-bookmark\`, dọn sạch bằng `Remove-Item -LiteralPath <dir> -Recurse -Force`.
 - Khi người dùng yêu cầu `--in-place` (chỉ được phép trên tệp **không** có chữ ký số), script tự tạo bản sao lưu kiểm chứng `<stem>.bak.pdf` trước khi thay thế.
 
 ### Định dạng Bàn giao (`FR-018`)
@@ -162,6 +175,6 @@ python "<skill_dir>\scripts\vpdf_bookmark.py" apply `
 
 ### Tinh chỉnh Nhanh 1 Lượt (`1-Turn Refinement`)
 - Khi người dùng nhắn chỉnh sửa sau khi đã xuất file (*"ẩn cấp 3, đổi tên mục X, dời Chương 2 sang trang 45"*):
-  1. Đọc và cập nhật tệp `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` đã lưu tự động sau lượt trước.
+  1. Đọc (bằng `read_file` hoặc `Get-Content -LiteralPath ... -Encoding UTF8 -Raw`) và cập nhật tệp `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` đã lưu tự động sau lượt trước.
   2. Gọi lại `apply --if-exists overwrite` trực tiếp từ **tệp PDF gốc nguyên vẹn** (tuyệt đối không áp đè lặp lên `_bookmarked.pdf` và không đẻ rác `_v2`/`_v3`).
   3. Nếu gặp `Exit Code 5` (`WinError 32`), hiển thị Mẫu khóa ghi ở Mục 6.

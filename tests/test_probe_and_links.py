@@ -449,3 +449,132 @@ class TestRenderPages:
         # (Here tmp_path is shared with fixture, so check only our subdirs were added)
         new_items = set(pdf_scanned_with_toc.parent.iterdir()) - src_files_before
         assert new_items <= {grid_dir, single_dir}
+
+
+class TestVisualTocCheckRoutingV101:
+    """T005 (US1 / QA-004): Verify PdfProbeManifest and ProbeStdoutSummary emit
+    visual_toc_check_required and next_action while preserving recommended_tier & one_shot_eligible.
+    """
+
+    def _make_heavy_hybrid_fake_ocr(self, tmp_path: Path, page_count: int = 32) -> Path:
+        """Create a fast >30p hybrid_fake_ocr PDF using a tiny full-page stretched PNG + garbled hidden text."""
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
+        pix.set_rect(pix.irect, (255, 255, 255))
+        png_bytes = pix.tobytes("png")
+
+        pdf_path = tmp_path / f"hybrid_fake_ocr_{page_count}p.pdf"
+        doc = pymupdf.open()
+        for num in range(1, page_count + 1):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=png_bytes)
+            garbled = (
+                f"Chu'o'ng l\ufffd Di6u {num} \ufffd\ufffd\ue001\ue002 "
+                "M\ufffd\ufffd c l\ufffd c kh\ufffdng h\ufffdp l\ufffd " * 4
+            )
+            pg.insert_text((72, 100), garbled, fontname="helv", fontsize=11, render_mode=3)
+        doc.save(str(pdf_path))
+        doc.close()
+        return pdf_path
+
+    def test_scanned_and_fake_ocr_full_probes_require_visual_toc_check(
+        self,
+        pdf_scanned_short: Path,
+        pdf_scanned_with_toc: Path,
+        pdf_scanned_heavy: Path,
+        pdf_hybrid_fake_ocr: Path,
+        tmp_path: Path,
+    ) -> None:
+        pdf_hybrid_heavy = self._make_heavy_hybrid_fake_ocr(tmp_path, page_count=32)
+
+        cases = [
+            (pdf_scanned_short, "scanned_image_only", "scanned_short"),
+            (pdf_scanned_with_toc, "scanned_image_only", "scanned_short"),
+            (pdf_scanned_heavy, "scanned_image_only", "scanned_heavy_opt_in_ocr"),
+            (pdf_hybrid_fake_ocr, "hybrid_fake_ocr", "scanned_short"),
+            (pdf_hybrid_heavy, "hybrid_fake_ocr", "scanned_heavy_opt_in_ocr"),
+        ]
+        for idx, (pdf_path, expected_cls, expected_tier) in enumerate(cases):
+            out_json = tmp_path / f"probe_scan_route_{idx}.json"
+            proc = _run_cli("probe", "--pdf", str(pdf_path), "--out", str(out_json))
+            assert proc.returncode == 0, proc.stderr + proc.stdout
+
+            stdout_summary = json.loads(proc.stdout)
+            manifest = json.loads(out_json.read_text(encoding="utf-8"))
+
+            assert manifest["text_health"]["classification"] == expected_cls
+            assert manifest["recommended_tier"] == expected_tier
+            assert manifest["one_shot_eligible"] is False
+            assert manifest["visual_toc_check_required"] is True
+            assert manifest["next_action"] == "render_grid_check_visual_toc_before_ocr"
+
+            # Consistency invariant between probe.json and stdout summary
+            assert stdout_summary["recommended_tier"] == expected_tier
+            assert stdout_summary["one_shot_eligible"] is False
+            assert stdout_summary["visual_toc_check_required"] is True
+            assert stdout_summary["next_action"] == "render_grid_check_visual_toc_before_ocr"
+            assert manifest["visual_toc_check_required"] == stdout_summary["visual_toc_check_required"]
+            assert manifest["next_action"] == stdout_summary["next_action"]
+
+    def test_digital_and_chunked_probes_do_not_require_visual_toc_check(
+        self,
+        pdf_valid_links_toc: Path,
+        pdf_front_toc_roman: Path,
+        pdf_body_headings_with_chrome: Path,
+        pdf_unstructured: Path,
+        pdf_legacy_vn_mixed: Path,
+        pdf_scanned_heavy: Path,
+        tmp_path: Path,
+    ) -> None:
+        digital_cases = [
+            (pdf_valid_links_toc, "digital_clean", "link_goto", True),
+            (pdf_front_toc_roman, "digital_clean", "printed_toc", True),
+            (pdf_body_headings_with_chrome, "digital_clean", "body_headings", False),
+            (pdf_unstructured, "digital_clean", "unstructured", False),
+            (pdf_legacy_vn_mixed, "digital_legacy_vn", "printed_toc", True),
+        ]
+        for idx, (pdf_path, expected_cls, expected_tier, expected_oneshot) in enumerate(digital_cases):
+            out_json = tmp_path / f"probe_dig_route_{idx}.json"
+            proc = _run_cli("probe", "--pdf", str(pdf_path), "--out", str(out_json))
+            assert proc.returncode == 0, proc.stderr + proc.stdout
+
+            stdout_summary = json.loads(proc.stdout)
+            manifest = json.loads(out_json.read_text(encoding="utf-8"))
+
+            assert manifest["text_health"]["classification"] == expected_cls
+            assert manifest["recommended_tier"] == expected_tier
+            assert manifest["one_shot_eligible"] is expected_oneshot
+            assert manifest["visual_toc_check_required"] is False
+            assert manifest["next_action"] == "follow_recommended_tier"
+
+            assert stdout_summary["visual_toc_check_required"] is False
+            assert stdout_summary["next_action"] == "follow_recommended_tier"
+            assert manifest["visual_toc_check_required"] == stdout_summary["visual_toc_check_required"]
+            assert manifest["next_action"] == stdout_summary["next_action"]
+
+        # Chunked --pages calls (both scanned and digital) MUST emit visual_toc_check_required == False
+        chunk_cases = [
+            (pdf_scanned_heavy, "1-10", "scanned_heavy_opt_in_ocr"),
+            (pdf_front_toc_roman, "1-10", "body_headings"),
+        ]
+        for idx, (pdf_path, pages_spec, expected_tier) in enumerate(chunk_cases):
+            out_json = tmp_path / f"probe_chunk_route_{idx}.json"
+            proc = _run_cli(
+                "probe",
+                "--pdf",
+                str(pdf_path),
+                "--pages",
+                pages_spec,
+                "--out",
+                str(out_json),
+            )
+            assert proc.returncode == 0, proc.stderr + proc.stdout
+
+            stdout_summary = json.loads(proc.stdout)
+            manifest = json.loads(out_json.read_text(encoding="utf-8"))
+
+            assert manifest["recommended_tier"] == expected_tier
+            assert manifest["one_shot_eligible"] is False
+            assert manifest["visual_toc_check_required"] is False
+            assert manifest["next_action"] == "follow_recommended_tier"
+            assert stdout_summary["visual_toc_check_required"] is False
+            assert stdout_summary["next_action"] == "follow_recommended_tier"

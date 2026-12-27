@@ -15,7 +15,7 @@
 
 ### 1. Chuỗi nhận diện cấu trúc 4 tầng ưu tiên
 - **Tầng 1 — Liên kết nội bộ (`LINK_GOTO`)**: Trích xuất trực tiếp liên kết Mục lục có sẵn, đồng thời tự động loại bỏ lỗi xuất Word/WPS trỏ toàn bộ về trang 1, liên kết tự trỏ/không đơn điệu và các trang `CHỈ MỤC` / `INDEX` / `TÀI LIỆU THAM KHẢO` / `DANH MỤC HÌNH` / `BẢNG`.
-- **Tầng 2 — Mục lục in đầu/cuối sách & Mục lục ảnh (`printed_toc` / `vision_toc`)**: Quét đồng thời đầu và cuối tài liệu, phân biệt Mục lục thật với Chỉ mục; xử lý chuẩn Mục lục 2 cột, tiêu đề ngắt nhiều dòng và khoảng năm (`2025 - 2030`) không bị cắt nhầm thành số trang. Với PDF scan ảnh hoặc OCR ẩn bị lỗi, tự động render lưới `96 DPI` tìm trang Mục lục rồi đọc trực quan ở `>= 180 DPI` và xác minh neo ảnh trước khi quyết định có cần OCR hay không.
+- **Tầng 2 — Mục lục in đầu/cuối sách & Mục lục ảnh (`printed_toc` / `vision_toc`)**: Quét đồng thời đầu và cuối tài liệu, phân biệt Mục lục thật với Chỉ mục; xử lý chuẩn Mục lục 2 cột, tiêu đề ngắt nhiều dòng và khoảng năm (`2025 - 2030`) không bị cắt nhầm thành số trang. Với PDF scan ảnh hoặc OCR ẩn bị lỗi, `probe` phát tín hiệu tường minh `visual_toc_check_required` / `next_action` định tuyến qua lưới `96 DPI` 2 đầu (`1–12` và `N-11..N`) cùng đọc trực quan ở `>= 180 DPI` trước khi hỏi OCR, tự động bổ sung 1 node Cấp 1 đã xác minh cho Front/Back Matter bị bỏ sót và giữ nguyên chính tả gốc của tác giả.
 - **Tầng 3 — Tiêu đề thân bài không có Mục lục (`body_headings`)**: Khử đầu trang/chân trang lặp lại theo cửa sổ trượt 10–14 trang (kể cả trang chẵn/lẻ), loại watermark xoay chéo (`abs(dir[1]) > 0.05`), chú thích `Hình`/`Bảng`/`Figure`/`Table` và câu văn thường lệch cỡ chữ nhỏ; hiệu chuẩn cỡ chữ thân bài cục bộ theo từng phân đoạn reset số trang.
 - **Tầng 4 — PDF scan không có Mục lục & OCR cục bộ opt-in**: Tài liệu ngắn `<= 30` trang đọc trực quan theo mẫu; tài liệu nặng `> 30` trang **dừng bắt buộc với 3 lựa chọn rõ ràng** (tuyệt đối không tự tải model ngầm). Khi người dùng đồng ý, `scripts/ocr_chunk_worker.py` chạy cô lập trên Python `3.12` (PEP 723 `uv run --python 3.12`) và lưu cache theo mã SHA-256 tại `%LOCALAPPDATA%\v-pdf-bookmark\cache\`.
 
@@ -34,7 +34,7 @@
 - **Bảo vệ chữ ký số `/Sig` 3 lớp**: Phát hiện AcroForm signature, widget `/Sig` và `/ByteRange` (Exit Code `4`); cấm `--in-place` ngay cả khi người dùng đồng ý tạo bản sao `--allow-signed`.
 - **Cổng mật khẩu & phân quyền**: Xác thực qua biến môi trường `--password-env` không ghi log mật khẩu (Exit Code `3`), mặc định giữ nguyên mã hóa bằng `PDF_ENCRYPT_KEEP`, và chỉ xuất bản giải mã khi có cờ tường minh `--allow-unlock-copy` kèm cảnh báo tiếng Việt.
 - **Đích đến an toàn & kiểm chứng round-trip bắt buộc**: Ghi đích theo trang (`zoom == 0` kiểm chứng cả trên trang xoay `90°/180°/270°` và cắt lề `CropBox`), chỉ đặt `/PageMode /UseOutlines` khi chưa đặt/`UseNone` (giữ nguyên `/FullScreen`...), bắt lỗi file đang mở `WinError 32` (Exit Code `5`), và mở lại file bằng PyMuPDF để xuất biên nhận `VerificationReceipt` (`PASS`, Exit Code `6` nếu sai lệch).
-- **Chỉnh sửa 1 lượt & không để lại file rác**: Lưu phiên `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` để sửa nhanh trong 1 lượt từ file gốc nguyên vẹn, tự động dọn PNG/file tạm sau `PASS` và giữ thư mục PDF của người dùng hoàn toàn sạch sẽ.
+- **Chỉnh sửa 1 lượt & dọn phiên tạm có giới hạn**: Lưu phiên `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` (có thể ghi đè qua `VPDF_TEMP_DIR`) để sửa nhanh trong 1 lượt từ file gốc nguyên vẹn, dọn PNG/file tạm sau `PASS`, tự động tỉa các phiên cũ (`<= 20` LRU, `<= 14` ngày TTL) đồng thời bảo vệ thư mục `job_*` đang chạy trong `< 1 giờ`, giữ thư mục PDF người dùng hoàn toàn sạch sẽ.
 
 ---
 
@@ -115,7 +115,7 @@ v-pdf-bookmark/
 │   ├── outline-schema.json        # JSON Schema chuẩn (Draft 2020-12)
 │   ├── vietnamese-patterns.md     # Mẫu cấu trúc văn bản pháp luật/học thuật tiếng Việt
 │   └── pdf-edge-cases.md          # Sổ tay xử lý tình huống biên (offset, scan, khóa, chữ ký)
-└── tests/                         # 102 kiểm thử tổng hợp pytest + kiểm tra chéo bằng pypdf
+└── tests/                         # 110 kiểm thử tổng hợp pytest + kiểm tra chéo bằng pypdf
 ```
 
 Chạy toàn bộ bộ kiểm thử tổng hợp (tạo PDF tự động hoàn toàn trong `tmp_path`, không chứa PDF bản quyền):

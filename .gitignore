@@ -1,8 +1,9 @@
-# Local Spec Kit, Agent & Graphify workspace directories (kept locally, excluded from public repo)
+# Local Spec Kit, Agent, QA & Graphify workspace directories (kept locally, excluded from public repo)
 .agents/
 .specify/
 specs/
 graphify-out/
+qa_sessions/
 
 # Packaged skill archives (attached to GitHub Releases instead of git tree)
 *.skill

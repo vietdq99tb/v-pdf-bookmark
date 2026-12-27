@@ -57,14 +57,14 @@ jobs:
           print("HYGIENE_OK")
           PY
 
-      - name: Run cross-platform pytest suite (97 core tests)
+      - name: Run cross-platform pytest suite (102 core tests)
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           python -B -m pytest -o "cache_dir=/tmp/vpdf-pytest-cache" tests/ --ignore=tests/test_install_ps1.py -v
 
   windows-full-suite-and-skill-package:
-    name: Windows Python 3.12 (Full 102 Tests + .skill Package Smoke)
+    name: Windows Python 3.12 (Full 110 Tests + .skill Package Smoke)
     runs-on: windows-latest
     defaults:
       run:
@@ -84,7 +84,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "pymupdf>=1.24" "pytest>=8.0" "pypdf>=4.0"
 
-      - name: Run full 102-test suite including install.ps1 integration
+      - name: Run full 110-test suite including install.ps1 integration
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTHONUTF8: "1"

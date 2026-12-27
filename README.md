@@ -15,7 +15,7 @@
 
 ### 1. 4-Tier Extraction Cascade
 - **Tier 1 — Clickable `LINK_GOTO` Extraction**: Reads internal ToC links directly while filtering out broken Word/WPS all-page-1 exports, self-pointing/non-monotonic links, and `CHỈ MỤC` / `INDEX` / `TÀI LIỆU THAM KHẢO` / `DANH MỤC HÌNH` / `BẢNG` pages.
-- **Tier 2 — Front & Back Printed / Visual ToC**: Automatically scans both front and back pages, disambiguating true ToCs from Indexes; handles 2-column layouts, wrapped multi-line titles, and year ranges (`2025 - 2030`) without mis-splitting years as page numbers. For image-only or garbled-OCR PDFs, routes through `96 DPI` grid discovery and `>= 180 DPI` single-page visual reading with visual anchor verification before ever prompting for OCR.
+- **Tier 2 — Front & Back Printed / Visual ToC**: Automatically scans both front and back pages, disambiguating true ToCs from Indexes; handles 2-column layouts, wrapped multi-line titles, and year ranges (`2025 - 2030`) without mis-splitting years as page numbers. For image-only or garbled-OCR PDFs, `probe` emits explicit `visual_toc_check_required` / `next_action` signals routing through dual-end `96 DPI` grid discovery (`1–12` and `N-11..N`) and `>= 180 DPI` single-page visual reading before ever prompting for OCR, automatically supplementing 1 verified Level-1 node per omitted Front/Back Matter section while preserving verbatim source spelling.
 - **Tier 3 — TOC-less Body Heading Detection**: Strips running headers/footers via 10–14 page sliding windows (including recto/verso parity), filters rotated watermarks (`abs(dir[1]) > 0.05`), captions (`Hình`/`Bảng`/`Figure`/`Table`), and small-delta unbolded body prose, and calibrates modal body font sizes locally per sub-document reset span.
 - **Tier 4 — Scanned PDF Triage & Opt-In Local OCR**: Short scanned PDFs (`<= 30` pages) use visual sampling; heavy TOC-less scanned PDFs (`> 30` pages) hard-stop with an explicit 3-option consent prompt (zero silent downloads). When approved, `scripts/ocr_chunk_worker.py` runs in an isolated Python `3.12` PEP 723 environment (`uv run --python 3.12`) with SHA-256 caching under `%LOCALAPPDATA%\v-pdf-bookmark\cache\`.
 
@@ -34,7 +34,7 @@
 - **3-Layer Digital Signature (`/Sig`) Guard**: Detects AcroForm signatures, `/Sig` widgets, and `/ByteRange` markers (Exit Code `4`); forbids `--in-place` even when `--allow-signed` is used for a copy.
 - **Password & Permission Gate**: Authenticates via `--password-env` with zero password logging (Exit Code `3`), preserves existing encryption by default via `PDF_ENCRYPT_KEEP`, and requires explicit `--allow-unlock-copy` (with a visible warning) if writing an unencrypted copy.
 - **Reader-Safe Destinations & Post-Write Verification**: Writes page-level destinations (`zoom == 0` verified across `0°/90°/180°/270°` rotated and cropped pages), sets `/PageMode /UseOutlines` only when unset/`UseNone` (preserving `/FullScreen`, etc.), catches `WinError 32` open-file locks (Exit Code `5`), and runs mandatory PyMuPDF round-trip verification (`VerificationReceipt`, Exit Code `6` on mismatch).
-- **1-Turn Refinement & Clean Workspace**: Persists `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` for instant follow-up edits from the untouched source PDF and cleans temporary PNGs/chunks after `PASS`, leaving zero clutter in user PDF directories.
+- **1-Turn Refinement & Bounded Temp Cleanup**: Persists `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` (overridable via `VPDF_TEMP_DIR`) for instant follow-up edits from the untouched source PDF, cleans temporary PNGs/chunks after `PASS`, prunes stale sibling sessions (`<= 20` LRU, `<= 14` days TTL) while protecting concurrent `< 1h` `job_*` directories, and leaves zero clutter in user PDF directories.
 
 ---
 
@@ -115,7 +115,7 @@ v-pdf-bookmark/
 │   ├── outline-schema.json        # Canonical JSON Schema (Draft 2020-12)
 │   ├── vietnamese-patterns.md     # Vietnamese legal/academic heading & budget patterns
 │   └── pdf-edge-cases.md          # Edge-case playbook (offsets, scans, locks, signatures)
-└── tests/                         # 102 synthetic pytest tests + pypdf cross-reader checks
+└── tests/                         # 110 synthetic pytest tests + pypdf cross-reader checks
 ```
 
 Run the full synthetic test suite (zero copyrighted PDFs required; all fixtures are generated programmatically in `tmp_path`):

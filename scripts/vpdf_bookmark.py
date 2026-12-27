@@ -14,9 +14,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,12 @@ EXIT_AUTH_OR_PERMISSION_BLOCKED = 3
 EXIT_SIGNATURE_CONSENT_REQUIRED = 4
 EXIT_FILE_LOCKED = 5
 EXIT_VERIFICATION_FAILED = 6
+
+# Bounded temporary session store policy per data-model.md (TempSessionStorePolicy / QA-003)
+MAX_RETAINED_SESSIONS = 20
+SESSION_TTL_SECONDS = 14 * 86400  # 1,209,600 seconds (14 days)
+CONCURRENT_JOB_GRACE_SECONDS = 3600  # 1 hour grace window for concurrent job_* dirs
+_SESSION_DIR_RE = re.compile(r"^[0-9a-f]{8}$")
 
 
 def configure_utf8_stdio() -> None:
@@ -77,9 +85,21 @@ def sha256_file(path: Path | str) -> str:
     return h.hexdigest()
 
 
+def get_temp_root() -> Path:
+    """Return root directory for V-PDF Bookmark temporary session workspaces.
+
+    Honors optional VPDF_TEMP_DIR environment variable (when non-empty after strip),
+    falling back to %TEMP%\\v-pdf-bookmark.
+    """
+    override = os.environ.get("VPDF_TEMP_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path(tempfile.gettempdir()) / "v-pdf-bookmark"
+
+
 def get_session_temp_dir(source_sha256: str) -> Path:
-    """Return isolated %TEMP%\\v-pdf-bookmark\\<sha256_8> directory."""
-    base = Path(tempfile.gettempdir()) / "v-pdf-bookmark" / source_sha256[:8]
+    """Return isolated <temp_root>\\<sha256_8> directory."""
+    base = get_temp_root() / source_sha256[:8]
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -92,29 +112,80 @@ def _is_within_dir(child: Path, parent: Path) -> bool:
         return False
 
 
+def _session_activity_mtime(sess_path: Path) -> float | None:
+    """Return activity mtime for a <sha256_8> session dir (outline.json mtime if present, else dir mtime)."""
+    outline_file = sess_path / "outline.json"
+    try:
+        if outline_file.is_file():
+            return outline_file.stat().st_mtime
+    except OSError:
+        pass
+    try:
+        return sess_path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _dir_latest_mtime(dir_path: Path) -> float | None:
+    """Return latest mtime across a directory and all nested files/subdirs, or None if unreadable."""
+    try:
+        latest = dir_path.stat().st_mtime
+    except OSError:
+        return None
+    try:
+        for root, dirs, files in os.walk(dir_path):
+            root_path = Path(root)
+            for name in dirs:
+                try:
+                    m = (root_path / name).stat().st_mtime
+                    if m > latest:
+                        latest = m
+                except OSError:
+                    pass
+            for name in files:
+                try:
+                    m = (root_path / name).stat().st_mtime
+                    if m > latest:
+                        latest = m
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return latest
+
+
 def cleanup_session_temp_files(
     source_sha256: str,
     *,
     outline_path: Path | None = None,
     keep_outline: bool = True,
+    max_sessions: int = MAX_RETAINED_SESSIONS,
+    max_age_seconds: int = SESSION_TTL_SECONDS,
+    job_grace_seconds: int = CONCURRENT_JOB_GRACE_SECONDS,
+    now: float | None = None,
 ) -> dict[str, int]:
-    """Remove rendered PNGs and temporary job files under %TEMP%\\v-pdf-bookmark\\
-    after apply PASS while preserving %TEMP%\\v-pdf-bookmark\\<sha256_8>\\outline.json
-    for 1-turn follow-up edits (FR-020).
+    """Remove rendered PNGs and temporary job files under <temp_root> after apply PASS,
+    preserve <temp_root>\\<sha256_8>\\outline.json for 1-turn follow-up edits (FR-020),
+    and enforce bounded TTL (<=14d) + LRU (<=20 sessions) + stale job_* (>1h) pruning (FR-007).
     """
-    temp_root = (Path(tempfile.gettempdir()) / "v-pdf-bookmark").resolve()
+    now_ts = time.time() if now is None else float(now)
+    temp_root = get_temp_root().resolve()
     sess_dir = (temp_root / source_sha256[:8]).resolve()
     preserved_outline = (sess_dir / "outline.json").resolve()
     removed_files = 0
     removed_dirs = 0
+    pruned_session_dirs = 0
+    pruned_stale_job_dirs = 0
+    current_top_job_dir: Path | None = None
 
+    # Step (a): Clean intermediates inside active session dir & current job_* dir
     if sess_dir.is_dir():
         for item in list(sess_dir.iterdir()):
             try:
                 if keep_outline and item.resolve() == preserved_outline:
                     continue
                 if item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
+                    shutil.rmtree(item)
                     removed_dirs += 1
                 else:
                     item.unlink(missing_ok=True)
@@ -130,12 +201,72 @@ def cleanup_session_temp_files(
                 if len(rel.parts) >= 2:
                     top_job_dir = (temp_root / rel.parts[0]).resolve()
                     if top_job_dir != sess_dir and top_job_dir.name.startswith("job_"):
-                        shutil.rmtree(top_job_dir, ignore_errors=True)
-                        removed_dirs += 1
+                        current_top_job_dir = top_job_dir
+                        if top_job_dir.is_dir():
+                            shutil.rmtree(top_job_dir)
+                            removed_dirs += 1
         except OSError:
             pass
 
-    return {"removed_files": removed_files, "removed_dirs": removed_dirs}
+    if temp_root.is_dir():
+        # Step (b): Prune sibling <sha256_8> session dirs older than TTL (> max_age_seconds)
+        surviving_siblings: list[tuple[float, str, Path]] = []
+        for item in list(temp_root.iterdir()):
+            try:
+                if not item.is_dir():
+                    continue
+                resolved = item.resolve()
+                if resolved == sess_dir:
+                    continue
+                if _SESSION_DIR_RE.fullmatch(item.name):
+                    mtime = _session_activity_mtime(item)
+                    if mtime is None:
+                        continue
+                    if max_age_seconds >= 0 and (now_ts - mtime) > max_age_seconds:
+                        shutil.rmtree(item)
+                        pruned_session_dirs += 1
+                    else:
+                        surviving_siblings.append((mtime, item.name, item))
+            except OSError:
+                pass
+
+        # Step (c): Prune oldest surviving sibling <sha256_8> dirs (LRU) to enforce <= max_sessions
+        active_count = 1 if sess_dir.is_dir() else 0
+        effective_max = max(1, int(max_sessions))
+        allowed_siblings = max(0, effective_max - active_count)
+        if len(surviving_siblings) > allowed_siblings:
+            surviving_siblings.sort(key=lambda entry: (entry[0], entry[1]))
+            overflow = len(surviving_siblings) - allowed_siblings
+            for _mtime, _name, old_dir in surviving_siblings[:overflow]:
+                try:
+                    shutil.rmtree(old_dir)
+                    pruned_session_dirs += 1
+                except OSError:
+                    pass
+
+        # Step (d): Prune abandoned sibling job_* dirs older than concurrent grace window (> 1h)
+        for item in list(temp_root.iterdir()):
+            try:
+                if not item.is_dir() or not item.name.startswith("job_"):
+                    continue
+                resolved = item.resolve()
+                if resolved == sess_dir or (current_top_job_dir is not None and resolved == current_top_job_dir):
+                    continue
+                latest_mtime = _dir_latest_mtime(item)
+                if latest_mtime is None:
+                    continue
+                if (now_ts - latest_mtime) > job_grace_seconds:
+                    shutil.rmtree(item)
+                    pruned_stale_job_dirs += 1
+            except OSError:
+                pass
+
+    return {
+        "removed_files": removed_files,
+        "removed_dirs": removed_dirs,
+        "pruned_session_dirs": pruned_session_dirs,
+        "pruned_stale_job_dirs": pruned_stale_job_dirs,
+    }
 
 
 def emit_json(payload: dict[str, Any]) -> None:
@@ -286,6 +417,8 @@ def _handle_probe(args: argparse.Namespace) -> int:
             "status": "OK",
             "out_file": str(Path(args.out).resolve()),
             "recommended_tier": manifest["recommended_tier"],
+            "visual_toc_check_required": manifest["visual_toc_check_required"],
+            "next_action": manifest["next_action"],
             "one_shot_eligible": manifest["one_shot_eligible"],
             "page_count": manifest["page_count"],
             "signature_audit": manifest["signature_audit"],

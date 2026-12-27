@@ -1246,6 +1246,8 @@ def build_probe_manifest(
             "body_headings_tier3": body_headings_tier3,
             "chunk_plan": None,
             "recommended_tier": recommended_tier,
+            "visual_toc_check_required": False,
+            "next_action": "follow_recommended_tier",
             "one_shot_eligible": False,
             "recognition_chunk": recognition_chunk,
         }
@@ -1314,6 +1316,16 @@ def build_probe_manifest(
     else:
         recommended_tier = "unstructured"
 
+    # Explicit backward-compatible visual-ToC pre-check routing hint (QA-004 / FR-002)
+    visual_toc_check_required = bool(
+        classification in ("scanned_image_only", "hybrid_fake_ocr")
+    )
+    next_action = (
+        "render_grid_check_visual_toc_before_ocr"
+        if visual_toc_check_required
+        else "follow_recommended_tier"
+    )
+
     # Strict 1-shot eligibility at probe time (NEVER true for body_headings/chunked/scanned)
     one_shot_eligible = bool(
         recommended_tier in ("link_goto", "printed_toc")
@@ -1340,5 +1352,7 @@ def build_probe_manifest(
         "body_headings_tier3": body_headings_tier3,
         "chunk_plan": chunk_plan,
         "recommended_tier": recommended_tier,
+        "visual_toc_check_required": visual_toc_check_required,
+        "next_action": next_action,
         "one_shot_eligible": one_shot_eligible,
     }

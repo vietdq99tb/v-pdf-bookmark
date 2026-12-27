@@ -286,7 +286,7 @@ class TestExistingTocModesAndOneTurnRefinement:
     def test_if_exists_policies_and_one_turn_refinement_from_untouched_source(
         self, pdf_front_toc_roman: Path, tmp_path: Path
     ) -> None:
-        import tempfile
+        from vpdf_bookmark import get_temp_root
 
         src_sha = _sha256(pdf_front_toc_roman)
         outline_v1 = tmp_path / "outline_v1.json"
@@ -318,8 +318,8 @@ class TestExistingTocModesAndOneTurnRefinement:
         assert first_out.name == f"{pdf_front_toc_roman.stem}_bookmarked.pdf"
         assert r1["actual_bookmark_count"] == 4
 
-        # Verify session outline persisted in %TEMP%\v-pdf-bookmark\<sha256_8>\outline.json
-        sess_outline = Path(tempfile.gettempdir()) / "v-pdf-bookmark" / src_sha[:8] / "outline.json"
+        # Verify session outline persisted in <temp_root>\<sha256_8>\outline.json
+        sess_outline = get_temp_root() / src_sha[:8] / "outline.json"
         assert sess_outline.exists()
 
         # Default --if-exists suffix creates non-clobbering _bookmarked_2.pdf
@@ -995,10 +995,11 @@ class TestConvergenceSecurityAndContracts:
         self, pdf_front_toc_roman: Path, tmp_path: Path
     ) -> None:
         import shutil
-        import tempfile
+
+        from vpdf_bookmark import get_temp_root
 
         src_sha = _sha256(pdf_front_toc_roman)
-        temp_root = Path(tempfile.gettempdir()) / "v-pdf-bookmark"
+        temp_root = get_temp_root()
         sess_dir = temp_root / src_sha[:8]
         job_dir = temp_root / f"job_t042_{src_sha[:8]}"
 
@@ -1193,5 +1194,287 @@ class TestConvergenceSecurityAndContracts:
         assert rcpt_fail["status"] == "FAIL"
         assert rcpt_fail["page_count_after"] == 4
         assert rcpt_fail["page_count_after"] >= 1
+
+
+class TestTempRootAndBoundedPruningV101:
+    """T013 (US3 / QA-003): Direct unit + CLI integration tests for get_temp_root(),
+    TempSessionStorePolicy constants, LRU (<=20), TTL (<=14d), active session protection,
+    concurrent <1h job_* grace window vs >1h stale job_* pruning, and zero host %TEMP% leakage.
+    """
+
+    def test_get_temp_root_honors_env_override_and_default_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import tempfile
+
+        from vpdf_bookmark import (
+            CONCURRENT_JOB_GRACE_SECONDS,
+            MAX_RETAINED_SESSIONS,
+            SESSION_TTL_SECONDS,
+            _SESSION_DIR_RE,
+            get_temp_root,
+        )
+
+        # Policy constants per data-model.md TempSessionStorePolicy
+        assert MAX_RETAINED_SESSIONS == 20
+        assert SESSION_TTL_SECONDS == 14 * 86400
+        assert CONCURRENT_JOB_GRACE_SECONDS == 3600
+        assert _SESSION_DIR_RE.fullmatch("deadbeef") is not None
+        assert _SESSION_DIR_RE.fullmatch("01234567") is not None
+        assert _SESSION_DIR_RE.fullmatch("DEADBEEF") is None
+        assert _SESSION_DIR_RE.fullmatch("1234567") is None
+        assert _SESSION_DIR_RE.fullmatch("job_1234") is None
+
+        # Autouse fixture already isolates VPDF_TEMP_DIR inside tmp_path
+        assert get_temp_root().resolve() == (tmp_path / "_vpdf_temp").resolve()
+
+        # Custom non-empty override (with surrounding whitespace trimmed)
+        custom = tmp_path / "custom_temp_root"
+        monkeypatch.setenv("VPDF_TEMP_DIR", f"  {custom}  ")
+        assert get_temp_root() == custom
+
+        # Empty / whitespace-only / unset VPDF_TEMP_DIR falls back to %TEMP%/v-pdf-bookmark
+        expected_default = Path(tempfile.gettempdir()) / "v-pdf-bookmark"
+        monkeypatch.setenv("VPDF_TEMP_DIR", "   ")
+        assert get_temp_root() == expected_default
+        monkeypatch.delenv("VPDF_TEMP_DIR", raising=False)
+        assert get_temp_root() == expected_default
+
+    def test_cleanup_prunes_lru_ttl_preserves_active_and_protects_concurrent_jobs(
+        self, tmp_path: Path
+    ) -> None:
+        import time
+
+        from vpdf_bookmark import (
+            CONCURRENT_JOB_GRACE_SECONDS,
+            MAX_RETAINED_SESSIONS,
+            SESSION_TTL_SECONDS,
+            cleanup_session_temp_files,
+            get_temp_root,
+        )
+
+        temp_root = get_temp_root()
+        temp_root.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+
+        # 1. Active session with old outline mtime (30d ago) -> MUST NEVER be pruned
+        active_sha = "a1b2c3d4" + "0" * 56
+        active_dir = temp_root / active_sha[:8]
+        (active_dir / "renders").mkdir(parents=True, exist_ok=True)
+        (active_dir / "renders" / "p1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (active_dir / "probe.json").write_text("{}", encoding="utf-8")
+        active_outline = active_dir / "outline.json"
+        active_outline.write_text('{"entries": []}', encoding="utf-8")
+        very_old = now_ts - (30 * 86400)
+        os.utime(active_outline, (very_old, very_old))
+        os.utime(active_dir, (very_old, very_old))
+
+        # Current job dir holding --outline -> MUST be removed immediately in Step (a)
+        cur_job_dir = temp_root / "job_current_run"
+        cur_job_dir.mkdir(parents=True, exist_ok=True)
+        cur_job_outline = cur_job_dir / "outline.json"
+        cur_job_outline.write_text('{"entries": []}', encoding="utf-8")
+
+        # 2. Three expired sibling sessions (> 14 days old) -> MUST be pruned by TTL
+        expired_names = ["e0000001", "e0000002", "e0000003"]
+        for i, name in enumerate(expired_names):
+            d = temp_root / name
+            d.mkdir()
+            ts = now_ts - (SESSION_TTL_SECONDS + (i + 1) * 3600)
+            if i < 2:
+                f = d / "outline.json"
+                f.write_text("{}", encoding="utf-8")
+                os.utime(f, (ts, ts))
+            os.utime(d, (ts, ts))
+
+        # 3. Twenty-three fresh sibling sessions (< 14 days old) -> oldest 4 evicted by LRU
+        # so total retained sessions = 1 (active) + 19 (newest siblings) == 20 (MAX_RETAINED_SESSIONS)
+        fresh_names = [f"f00000{i:02x}" for i in range(23)]
+        for i, name in enumerate(fresh_names):
+            d = temp_root / name
+            d.mkdir()
+            # Ascending mtimes: index 0 is oldest (10 days ago), index 22 is newest (10 min ago)
+            ts = now_ts - ((23 - i) * 6 * 3600)
+            f = d / "outline.json"
+            f.write_text("{}", encoding="utf-8")
+            os.utime(f, (ts, ts))
+            os.utime(d, (ts, ts))
+
+        # 4. Concurrent recent job_* (< 1h) -> MUST be protected
+        recent_job = temp_root / "job_concurrent_recent"
+        recent_job.mkdir()
+        recent_job_file = recent_job / "probe.json"
+        recent_job_file.write_text("{}", encoding="utf-8")
+        recent_ts = now_ts - (15 * 60)
+        os.utime(recent_job_file, (recent_ts, recent_ts))
+        os.utime(recent_job, (recent_ts, recent_ts))
+
+        # Concurrent nested job_* whose top dir is > 1h old but nested file is 5 min old -> MUST be protected
+        nested_job = temp_root / "job_concurrent_nested"
+        (nested_job / "renders").mkdir(parents=True)
+        nested_png = nested_job / "renders" / "page_0001.png"
+        nested_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        stale_ts = now_ts - (CONCURRENT_JOB_GRACE_SECONDS + 3600)
+        os.utime(nested_job, (stale_ts, stale_ts))
+        fresh_nested_ts = now_ts - (5 * 60)
+        os.utime(nested_png, (fresh_nested_ts, fresh_nested_ts))
+
+        # 5. Two stale abandoned job_* (> 1h) -> MUST be pruned
+        stale_jobs = ["job_stale_abandoned_1", "job_stale_abandoned_2"]
+        for i, jname in enumerate(stale_jobs):
+            jd = temp_root / jname
+            jd.mkdir()
+            jf = jd / "probe.json"
+            jf.write_text("{}", encoding="utf-8")
+            old_jts = now_ts - (CONCURRENT_JOB_GRACE_SECONDS + (i + 1) * 1800)
+            os.utime(jf, (old_jts, old_jts))
+            os.utime(jd, (old_jts, old_jts))
+
+        # 6. Non-matching directories (custom name, uppercase hex) -> MUST NEVER be pruned
+        non_matching = [temp_root / "custom_notes_dir", temp_root / "ABCDEF01"]
+        for nm in non_matching:
+            nm.mkdir()
+            os.utime(nm, (very_old, very_old))
+
+        summary = cleanup_session_temp_files(
+            active_sha,
+            outline_path=cur_job_outline,
+            keep_outline=True,
+            now=now_ts,
+        )
+
+        # Verify TempCleanupSummary return keys & exact counts
+        assert summary["removed_files"] == 1  # probe.json inside active_dir
+        assert summary["removed_dirs"] == 2  # renders/ inside active_dir + job_current_run
+        assert summary["pruned_session_dirs"] == 7  # 3 TTL + 4 LRU
+        assert summary["pruned_stale_job_dirs"] == 2  # 2 stale job_*
+
+        # Active session preserved with outline.json, intermediates gone
+        assert active_outline.is_file()
+        assert not (active_dir / "probe.json").exists()
+        assert not (active_dir / "renders").exists()
+        assert not cur_job_dir.exists()
+
+        # All expired sessions gone
+        for name in expired_names:
+            assert not (temp_root / name).exists()
+
+        # Oldest 4 fresh siblings evicted by LRU; newest 19 preserved
+        for name in fresh_names[:4]:
+            assert not (temp_root / name).exists()
+        for name in fresh_names[4:]:
+            assert (temp_root / name).is_dir()
+
+        # Total remaining <sha256_8> session directories == 20 (MAX_RETAINED_SESSIONS)
+        remaining_sessions = [
+            p.name for p in temp_root.iterdir()
+            if p.is_dir() and len(p.name) == 8 and all(c in "0123456789abcdef" for c in p.name)
+        ]
+        assert len(remaining_sessions) == MAX_RETAINED_SESSIONS
+        assert active_sha[:8] in remaining_sessions
+
+        # Concurrent <1h jobs and non-matching dirs survived; stale >1h jobs pruned
+        assert recent_job.is_dir()
+        assert nested_job.is_dir()
+        for jname in stale_jobs:
+            assert not (temp_root / jname).exists()
+        for nm in non_matching:
+            assert nm.is_dir()
+
+    def test_cli_apply_prunes_overflow_sessions_with_zero_host_temp_leak(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        import tempfile
+        import time
+
+        from vpdf_bookmark import (
+            CONCURRENT_JOB_GRACE_SECONDS,
+            MAX_RETAINED_SESSIONS,
+            SESSION_TTL_SECONDS,
+            get_temp_root,
+        )
+
+        real_host_temp = Path(tempfile.gettempdir()) / "v-pdf-bookmark"
+        real_before = (
+            {p.name for p in real_host_temp.iterdir()} if real_host_temp.is_dir() else set()
+        )
+
+        isolated_root = get_temp_root()
+        isolated_root.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+
+        # Seed 22 fresh + 2 expired sibling sessions + 1 live job + 1 stale job in isolated_root
+        for i in range(2):
+            d = isolated_root / f"d000000{i}"
+            d.mkdir()
+            ts = now_ts - (SESSION_TTL_SECONDS + 7200)
+            os.utime(d, (ts, ts))
+        for i in range(22):
+            d = isolated_root / f"c00000{i:02x}"
+            d.mkdir()
+            f = d / "outline.json"
+            f.write_text("{}", encoding="utf-8")
+            ts = now_ts - ((22 - i) * 3600)
+            os.utime(f, (ts, ts))
+            os.utime(d, (ts, ts))
+
+        live_job = isolated_root / "job_live_peer"
+        live_job.mkdir()
+        stale_job = isolated_root / "job_old_peer"
+        stale_job.mkdir()
+        old_jts = now_ts - (CONCURRENT_JOB_GRACE_SECONDS + 7200)
+        os.utime(stale_job, (old_jts, old_jts))
+
+        src_sha = _sha256(pdf_front_toc_roman)
+        outline_p = tmp_path / "outline_prune_cli.json"
+        outline_p.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "source_sha256": src_sha,
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [
+                        {"level": 1, "title": "Lời nói đầu", "page": 2},
+                        {"level": 1, "title": "Chương 1: Tổng quan", "page": 5},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        proc = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_p),
+            "--out",
+            str(tmp_path / "pruned_out.pdf"),
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert json.loads(proc.stdout)["status"] == "PASS"
+
+        # Active outline persisted; total sessions capped to 20; expired & stale job pruned; live job kept
+        assert (isolated_root / src_sha[:8] / "outline.json").is_file()
+        remaining_sessions = [
+            p.name for p in isolated_root.iterdir()
+            if p.is_dir() and len(p.name) == 8 and all(c in "0123456789abcdef" for c in p.name)
+        ]
+        assert len(remaining_sessions) == MAX_RETAINED_SESSIONS
+        assert src_sha[:8] in remaining_sessions
+        assert not (isolated_root / "d0000000").exists()
+        assert not (isolated_root / "d0000001").exists()
+        assert live_job.is_dir()
+        assert not stale_job.exists()
+
+        # Zero leakage into host %TEMP%\v-pdf-bookmark
+        real_after = (
+            {p.name for p in real_host_temp.iterdir()} if real_host_temp.is_dir() else set()
+        )
+        assert real_after - real_before == set()
 
 
