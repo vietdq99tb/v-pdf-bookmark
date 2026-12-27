@@ -13,7 +13,13 @@ from typing import Any, Sequence
 
 import pymupdf
 
-from _pdf_probe import classify_heading_pattern, parse_roman
+from _pdf_probe import (
+    _detect_sliding_window_chrome,
+    _extract_decoded_fragments,
+    classify_heading_pattern,
+    get_page_labels_safe,
+    parse_roman,
+)
 from _toc_sanitizer import sanitize_entries
 from _vn_encoding import (
     clean_title,
@@ -27,6 +33,9 @@ _TOC_HEADER_RE = re.compile(
 )
 _DOT_LEADER_RE = re.compile(r"(?:\.{3,}|\u2026+)")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_ATTRIBUTION_RE = re.compile(
+    r"(?:\([^()]{2,50}(?:19|20)\d{2}[^()]*\)|\s+\([^()]{3,50}\)\s*$)"
+)
 
 
 def _normalize_match_tokens(text: str) -> list[str]:
@@ -66,9 +75,23 @@ def _line_similarity(query: str, candidate_line: str) -> float:
     return round(0.70 * recall + 0.30 * precision, 4)
 
 
-def _identify_toc_like_pages(page_texts: dict[int, list[str]]) -> set[int]:
-    """Identify pages that are likely ToC or Index pages to avoid false self-matching."""
+def _identify_toc_like_pages(
+    page_texts: dict[int, list[str]],
+    anchor_titles: Sequence[str] | None = None,
+) -> set[int]:
+    """Identify pages that are likely ToC or Index pages (including dense >=3-hit
+    leaderless ToC pages) to avoid false self-matching (FR-010).
+    """
     toc_pages: set[int] = set()
+    clean_anchors = [clean_title(t) for t in (anchor_titles or []) if len(clean_title(t)) >= 4]
+    distinct_anchors: list[str] = []
+    seen_folds: set[str] = set()
+    for a in clean_anchors:
+        f = strip_vietnamese_diacritics(a)
+        if f and f not in seen_folds:
+            seen_folds.add(f)
+            distinct_anchors.append(a)
+
     for pnum, lines in page_texts.items():
         if any(_TOC_HEADER_RE.match(ln) for ln in lines[:4]):
             toc_pages.add(pnum)
@@ -76,7 +99,28 @@ def _identify_toc_like_pages(page_texts: dict[int, list[str]]) -> set[int]:
         leader_count = sum(1 for ln in lines if _DOT_LEADER_RE.search(ln))
         if len(lines) >= 4 and leader_count >= 3:
             toc_pages.add(pnum)
+            continue
+        if len(distinct_anchors) >= 3 and len(lines) >= 3:
+            top_lines = lines[:40]
+            matched_anchors = 0
+            for atitle in distinct_anchors:
+                if any(_line_similarity(atitle, ln) >= 0.80 for ln in top_lines):
+                    matched_anchors += 1
+                    if matched_anchors >= 3:
+                        toc_pages.add(pnum)
+                        break
     return toc_pages
+
+
+def _weighted_mode_offset(items: Sequence[dict[str, Any]], val_key: str) -> int:
+    """Similarity-weighted offset voting across matched anchors (FR-009)."""
+    weights: dict[int, float] = {}
+    counts: dict[int, int] = {}
+    for item in items:
+        off = int(item["matched_page"]) - int(item[val_key])
+        weights[off] = weights.get(off, 0.0) + max(0.05, float(item.get("similarity", 1.0)))
+        counts[off] = counts.get(off, 0) + 1
+    return max(weights.keys(), key=lambda off: (round(weights[off], 6), counts[off], -abs(off)))
 
 
 def _best_page_match(
@@ -86,38 +130,139 @@ def _best_page_match(
     candidate_pages: Sequence[int],
     *,
     preferred_page: int | None = None,
-) -> tuple[int | None, float]:
-    """Find the best matching body page for a given heading title."""
+    printed_raw: str = "",
+    page_frags: dict[int, tuple[float, list[dict[str, Any]]]] | None = None,
+    chrome_positions: set[tuple[int, int]] | None = None,
+    modal_body_size: float = 11.0,
+    page_labels_map: dict[int, str] | None = None,
+) -> tuple[int | None, float, bool]:
+    """Find the best matching body page using multi-signal scoring (2-3 line wraps,
+    displayHeading boost, auxiliary /PageLabels corroboration, attribution/table/chrome penalties).
+    """
     best_page: int | None = None
-    best_score = 0.0
+    best_rank = 0.0
+    best_sim = 0.0
+    best_label_corr = False
     best_dist = 10**9
+
+    query_has_parens = clean_title(title).endswith(")")
+    chrome_set = chrome_positions or set()
+    labels_map = page_labels_map or {}
+    printed_norm = printed_raw.strip().lower()
 
     for pnum in candidate_pages:
         if pnum in toc_pages:
             continue
-        lines = page_texts.get(pnum, [])
-        if not lines:
-            continue
-        page_best = 0.0
-        for idx, ln in enumerate(lines[:25]):
-            score = _line_similarity(title, ln)
-            # Slight tie-break boost for headings near the top of the page
-            if idx < 5 and score >= 0.65:
-                score = min(1.0, score + 0.03)
-            if score > page_best:
-                page_best = score
-        if page_best < 0.65:
+
+        p_label_corr = bool(printed_norm and labels_map.get(pnum, "").strip().lower() == printed_norm)
+        page_best_rank = 0.0
+        page_best_sim = 0.0
+
+        if page_frags is not None and pnum in page_frags:
+            _h, frags = page_frags[pnum]
+            if not frags:
+                continue
+            indexed = sorted(enumerate(frags), key=lambda pair: (round(pair[1]["y0"], 1), round(pair[1]["x0"], 1)))
+            top_indexed = indexed[:30]
+            # Precompute horizontal table-row peer counts on this page
+            peer_counts: dict[int, int] = {}
+            for fi, fr in top_indexed:
+                peer_counts[fi] = sum(
+                    1
+                    for oi, ofr in indexed
+                    if oi != fi
+                    and abs(ofr["y0"] - fr["y0"]) <= 3.0
+                    and max(fr["x0"] - ofr["x1"], ofr["x0"] - fr["x1"]) >= 18.0
+                )
+
+            # Build single-line + 2-line + 3-line wrapped candidates
+            cands: list[tuple[str, int, float, bool, bool, int]] = []
+            n_top = len(top_indexed)
+            for pos in range(n_top):
+                fi, fr = top_indexed[pos]
+                is_ch = (pnum, fi) in chrome_set
+                cands.append((fr["text"], pos, float(fr["font_size"]), bool(fr["is_bold"]), is_ch, peer_counts[fi]))
+                if pos + 1 < n_top:
+                    fi2, fr2 = top_indexed[pos + 1]
+                    dy12 = fr2["y0"] - fr["y1"]
+                    if -4.0 <= dy12 <= 28.0:
+                        txt12 = f"{fr['text']} {fr2['text']}"
+                        ch12 = is_ch and ((pnum, fi2) in chrome_set)
+                        cands.append(
+                            (
+                                txt12,
+                                pos,
+                                max(float(fr["font_size"]), float(fr2["font_size"])),
+                                bool(fr["is_bold"] or fr2["is_bold"]),
+                                ch12,
+                                min(peer_counts[fi], peer_counts[fi2]),
+                            )
+                        )
+                        if pos + 2 < n_top:
+                            fi3, fr3 = top_indexed[pos + 2]
+                            dy23 = fr3["y0"] - fr2["y1"]
+                            if -4.0 <= dy23 <= 28.0:
+                                txt123 = f"{txt12} {fr3['text']}"
+                                ch123 = ch12 and ((pnum, fi3) in chrome_set)
+                                cands.append(
+                                    (
+                                        txt123,
+                                        pos,
+                                        max(float(fr["font_size"]), float(fr2["font_size"]), float(fr3["font_size"])),
+                                        bool(fr["is_bold"] or fr2["is_bold"] or fr3["is_bold"]),
+                                        ch123,
+                                        min(peer_counts[fi], peer_counts[fi2], peer_counts[fi3]),
+                                    )
+                                )
+
+            for cand_txt, pos_idx, max_sz, is_bld, is_ch, p_cnt in cands:
+                base_sim = _line_similarity(title, cand_txt)
+                if base_sim < 0.65:
+                    continue
+                rank = base_sim
+                if pos_idx < 5:
+                    rank += 0.03
+                if (max_sz >= 1.35 * modal_body_size) or (is_bld and max_sz >= 1.15 * modal_body_size):
+                    rank += 0.08
+                if p_label_corr:
+                    rank += 0.06
+                if not query_has_parens and _ATTRIBUTION_RE.search(cand_txt):
+                    rank -= 0.12
+                if p_cnt >= 2:
+                    rank -= 0.15
+                if is_ch:
+                    rank -= 0.20
+
+                if rank >= 0.55 and rank > page_best_rank:
+                    page_best_rank = rank
+                    page_best_sim = min(1.0, max(0.0, rank))
+        else:
+            lines = page_texts.get(pnum, [])
+            if not lines:
+                continue
+            for idx, ln in enumerate(lines[:25]):
+                base_sim = _line_similarity(title, ln)
+                if base_sim < 0.65:
+                    continue
+                rank = base_sim + (0.03 if idx < 5 else 0.0) + (0.06 if p_label_corr else 0.0)
+                if rank > page_best_rank:
+                    page_best_rank = rank
+                    page_best_sim = min(1.0, max(0.0, rank))
+
+        if page_best_rank < 0.55:
             continue
 
         dist = abs(pnum - preferred_page) if preferred_page is not None else 0
-        if (page_best > best_score + 0.02) or (
-            abs(page_best - best_score) <= 0.02 and dist < best_dist
+        if (page_best_rank > best_rank + 0.02) or (
+            abs(page_best_rank - best_rank) <= 0.02 and dist < best_dist
         ):
-            best_score = page_best
+            best_rank = page_best_rank
+            best_sim = page_best_sim
             best_page = pnum
+            best_label_corr = p_label_corr
             best_dist = dist
 
-    return best_page, round(best_score, 4)
+    return best_page, round(best_sim, 4), best_label_corr
 
 
 def verify_anchors(
@@ -127,14 +272,49 @@ def verify_anchors(
     source_pdf: Path | str,
     window: int = 25,
 ) -> dict[str, Any]:
-    """Verify multi-anchor printed->physical mappings and solve offset segments."""
+    """Verify multi-anchor printed->physical mappings using multi-signal scoring,
+    auxiliary /PageLabels corroboration, dense ToC exclusion, and weighted segment voting.
+    """
     page_count = doc.page_count
     page_texts: dict[int, list[str]] = {}
-    for idx in range(page_count):
-        txt, _ = extract_page_decoded_text(doc[idx])
-        page_texts[idx + 1] = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    page_frags: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+    has_page_labels = bool(get_page_labels_safe(doc))
+    page_labels_map: dict[int, str] = {}
 
-    toc_pages = _identify_toc_like_pages(page_texts)
+    for idx in range(page_count):
+        pg = doc[idx]
+        pnum = idx + 1
+        frags = _extract_decoded_fragments(pg)
+        page_frags[pnum] = (float(pg.rect.height), frags)
+        if frags:
+            ordered = sorted(frags, key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
+            page_texts[pnum] = [f["text"] for f in ordered if f["text"]]
+        else:
+            txt, _ = extract_page_decoded_text(pg)
+            page_texts[pnum] = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if has_page_labels:
+            try:
+                page_labels_map[pnum] = str(pg.get_label() or "")
+            except Exception:
+                page_labels_map[pnum] = ""
+
+    chrome_positions, _ = _detect_sliding_window_chrome(page_frags)
+
+    # Compute modal body font size across non-chrome horizontal fragments
+    size_weights: Counter[float] = Counter()
+    for pnum, (_h, frags) in page_frags.items():
+        for f_idx, frag in enumerate(frags):
+            if (pnum, f_idx) in chrome_positions or abs(frag["dir"][1]) > 0.05:
+                continue
+            txt = frag["text"].strip()
+            if len(txt) < 3:
+                continue
+            bucket = round(float(frag["font_size"]) * 2.0) / 2.0
+            size_weights[bucket] += len(txt)
+    modal_body_size = size_weights.most_common(1)[0][0] if size_weights else 11.0
+
+    anchor_titles = [clean_title(str(item.get("title", ""))) for item in anchors]
+    toc_pages = _identify_toc_like_pages(page_texts, anchor_titles=anchor_titles)
     all_pages = list(range(1, page_count + 1))
 
     prelim: list[dict[str, Any]] = []
@@ -144,25 +324,35 @@ def verify_anchors(
         roman_val = parse_roman(printed_raw)
         arabic_val = int(printed_raw) if printed_raw.isdigit() else None
 
+        match_kw = {
+            "printed_raw": printed_raw,
+            "page_frags": page_frags,
+            "chrome_positions": chrome_positions,
+            "modal_body_size": modal_body_size,
+            "page_labels_map": page_labels_map,
+        }
+
         # Narrow search window around expected value first, then expand globally
         if arabic_val is not None:
             lo = max(1, arabic_val - window)
             hi = min(page_count, arabic_val + window)
             near_pages = list(range(lo, hi + 1))
-            matched_page, sim = _best_page_match(
-                title, page_texts, toc_pages, near_pages, preferred_page=arabic_val
+            matched_page, sim, label_corr = _best_page_match(
+                title, page_texts, toc_pages, near_pages, preferred_page=arabic_val, **match_kw
             )
             if matched_page is None:
-                matched_page, sim = _best_page_match(
-                    title, page_texts, toc_pages, all_pages, preferred_page=arabic_val
+                matched_page, sim, label_corr = _best_page_match(
+                    title, page_texts, toc_pages, all_pages, preferred_page=arabic_val, **match_kw
                 )
         elif roman_val is not None:
             front_pages = list(range(1, min(page_count, max(30, roman_val + window)) + 1))
-            matched_page, sim = _best_page_match(
-                title, page_texts, toc_pages, front_pages, preferred_page=roman_val
+            matched_page, sim, label_corr = _best_page_match(
+                title, page_texts, toc_pages, front_pages, preferred_page=roman_val, **match_kw
             )
         else:
-            matched_page, sim = _best_page_match(title, page_texts, toc_pages, all_pages)
+            matched_page, sim, label_corr = _best_page_match(
+                title, page_texts, toc_pages, all_pages, **match_kw
+            )
 
         prelim.append(
             {
@@ -173,18 +363,18 @@ def verify_anchors(
                 "matched_page": matched_page,
                 "similarity": sim,
                 "matched": matched_page is not None,
+                "page_label_corroborated": label_corr,
             }
         )
 
     segments: list[dict[str, Any]] = []
     anomalies: list[str] = []
 
-    # 1. Solve Roman front-matter segment
+    # 1. Solve Roman front-matter segment (similarity-weighted voting)
     roman_matched = [r for r in prelim if r["roman_val"] is not None and r["matched"]]
     roman_offset = 0
     if roman_matched:
-        offsets = [r["matched_page"] - r["roman_val"] for r in roman_matched]
-        roman_offset = Counter(offsets).most_common(1)[0][0]
+        roman_offset = _weighted_mode_offset(roman_matched, "roman_val")
         segments.append(
             {
                 "start_printed": roman_matched[0]["printed_page"],
@@ -198,13 +388,11 @@ def verify_anchors(
     # 2. Solve Arabic segments (constant, spread_2up, or piecewise_reset)
     arabic_matched = [r for r in prelim if r["arabic_val"] is not None and r["matched"]]
     if arabic_matched:
-        # Check for printed-page reset (concatenated multi-doc)
         has_reset = any(
             b["arabic_val"] < a["arabic_val"]
             for a, b in zip(arabic_matched, arabic_matched[1:])
         )
 
-        # Check 2-up spread slope (~0.5 physical pages per printed page)
         is_2up = False
         spread_offset = 0.0
         if not has_reset and len(arabic_matched) >= 3:
@@ -214,7 +402,6 @@ def verify_anchors(
             if dp >= 4:
                 slope = dm / dp
                 if 0.42 <= slope <= 0.58:
-                    # Verify every matched anchor fits ceil((printed + shift) / 2) within +-1
                     shifts = [r["matched_page"] - 0.5 * r["arabic_val"] for r in arabic_matched]
                     med_shift = sorted(shifts)[len(shifts) // 2]
                     residuals = [
@@ -236,7 +423,6 @@ def verify_anchors(
                 }
             )
         elif has_reset:
-            # Partition into piecewise segments wherever printed page resets
             groups: list[list[dict[str, Any]]] = [[arabic_matched[0]]]
             for item in arabic_matched[1:]:
                 if item["arabic_val"] < groups[-1][-1]["arabic_val"]:
@@ -244,8 +430,7 @@ def verify_anchors(
                 else:
                     groups[-1].append(item)
             for grp in groups:
-                offs = [r["matched_page"] - r["arabic_val"] for r in grp]
-                mode_off = Counter(offs).most_common(1)[0][0]
+                mode_off = _weighted_mode_offset(grp, "arabic_val")
                 segments.append(
                     {
                         "start_printed": grp[0]["printed_page"],
@@ -259,8 +444,17 @@ def verify_anchors(
         else:
             offs = [r["matched_page"] - r["arabic_val"] for r in arabic_matched]
             unique_offs = sorted(set(offs))
-            if max(unique_offs) - min(unique_offs) <= 1:
-                mode_off = Counter(offs).most_common(1)[0][0]
+            mode_off = _weighted_mode_offset(arabic_matched, "arabic_val")
+            inliers = [abs(o - mode_off) <= 1 for o in offs]
+            # Detect whether mismatches are isolated outliers (keep single constant segment -> emit drift warnings!)
+            # vs sustained mid-book offset shift (2+ consecutive anchors sharing a new offset).
+            has_sustained_shift = any(
+                (not inliers[i]) and (not inliers[i + 1]) and abs(offs[i] - offs[i + 1]) <= 1
+                for i in range(len(offs) - 1)
+            )
+            if (max(unique_offs) - min(unique_offs) <= 1) or (
+                not has_sustained_shift and (sum(inliers) / len(inliers) >= 0.60)
+            ):
                 segments.append(
                     {
                         "start_printed": arabic_matched[0]["printed_page"],
@@ -271,7 +465,6 @@ def verify_anchors(
                     }
                 )
             else:
-                # Offset drifted mid-book (unnumbered plates / missing scan pages) -> piecewise segments
                 curr_grp: list[dict[str, Any]] = [arabic_matched[0]]
                 curr_off = offs[0]
                 for r, off in zip(arabic_matched[1:], offs[1:]):
@@ -281,7 +474,7 @@ def verify_anchors(
                                 "start_printed": curr_grp[0]["printed_page"],
                                 "end_printed": curr_grp[-1]["printed_page"],
                                 "mode": "piecewise_reset",
-                                "offset": Counter([x["matched_page"] - x["arabic_val"] for x in curr_grp]).most_common(1)[0][0],
+                                "offset": _weighted_mode_offset(curr_grp, "arabic_val"),
                                 "scale": 1.0,
                             }
                         )
@@ -294,7 +487,7 @@ def verify_anchors(
                         "start_printed": curr_grp[0]["printed_page"],
                         "end_printed": curr_grp[-1]["printed_page"],
                         "mode": "piecewise_reset",
-                        "offset": Counter([x["matched_page"] - x["arabic_val"] for x in curr_grp]).most_common(1)[0][0],
+                        "offset": _weighted_mode_offset(curr_grp, "arabic_val"),
                         "scale": 1.0,
                     }
                 )
@@ -302,7 +495,7 @@ def verify_anchors(
                     f"Độ lệch số trang thay đổi giữa tài liệu (các mức lệch quan sát được: {unique_offs})."
                 )
 
-    # 3. Compute predicted_page & drift for every anchor
+    # 3. Compute predicted_page, drift, and per-entry warning for every anchor (FR-009)
     arabic_segs = [s for s in segments if s["mode"] != "roman"]
     anchor_results: list[dict[str, Any]] = []
     arabic_idx_cursor = 0
@@ -311,10 +504,8 @@ def verify_anchors(
         if r["roman_val"] is not None:
             predicted = r["roman_val"] + roman_offset
         elif r["arabic_val"] is not None and arabic_segs:
-            # Pick segment whose range matches (handles piecewise_reset by matching order/proximity)
             chosen_seg = arabic_segs[min(arabic_idx_cursor, len(arabic_segs) - 1)]
             if len(arabic_segs) > 1 and r["matched"]:
-                # Choose segment minimizing prediction error for reset/piecewise docs
                 chosen_seg = min(
                     arabic_segs,
                     key=lambda seg: abs(
@@ -324,16 +515,20 @@ def verify_anchors(
             predicted = int(round(chosen_seg["offset"] + chosen_seg["scale"] * r["arabic_val"]))
 
         drift: int | None = None
+        entry_warning: str | None = None
         if r["matched"] and predicted is not None:
             drift = int(r["matched_page"]) - predicted
             if abs(drift) > 1:
-                anomalies.append(
-                    f"Mốc '{r['title']}' (tr. in {r['printed_page']}) lệch {drift:+d} trang so với dự đoán (dự đoán {predicted}, khớp {r['matched_page']})."
+                entry_warning = (
+                    f"Mốc '{r['title']}' (tr. in {r['printed_page']}) lệch {drift:+d} trang so với dự đoán "
+                    f"(dự đoán {predicted}, khớp {r['matched_page']})."
                 )
+                anomalies.append(entry_warning)
         elif not r["matched"]:
-            anomalies.append(
+            entry_warning = (
                 f"Không tìm thấy mốc '{r['title']}' (tr. in {r['printed_page']}) trong nội dung tài liệu."
             )
+            anomalies.append(entry_warning)
 
         anchor_results.append(
             {
@@ -344,6 +539,8 @@ def verify_anchors(
                 "similarity": r["similarity"],
                 "matched": r["matched"],
                 "drift": drift,
+                "page_label_corroborated": bool(r["page_label_corroborated"]),
+                "warning": entry_warning,
             }
         )
 

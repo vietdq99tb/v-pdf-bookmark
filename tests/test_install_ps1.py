@@ -439,3 +439,116 @@ class TestSkillMdContract:
         local_qa = REPO_ROOT / "qa_sessions"
         if local_qa.is_dir():
             assert any(local_qa.iterdir()), "Local qa_sessions/ directory should retain its QA logs on disk"
+
+    def test_v110_us2_prompt_injection_untrusted_pdf_guardrail_in_section_2(self) -> None:
+        """T013 (US2 / FR-008): Verify SKILL.md Section 2 codifies the indirect prompt-injection
+        untrusted-PDF-data guardrail and documents v1.1.0 operational capabilities.
+        """
+        raw = SKILL_MD.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf")
+        text = raw.decode("utf-8")
+
+        sec2_start = text.find("## 2.")
+        sec3_start = text.find("## 3.")
+        assert sec2_start != -1 and sec3_start != -1 and sec2_start < sec3_start
+        sec2_text = text[sec2_start:sec3_start]
+
+        # Untrusted PDF data / indirect prompt-injection rule MUST be inside Section 2
+        assert "untrusted document data" in sec2_text.lower() or "không đáng tin cậy" in sec2_text.lower()
+        assert "prompt injection" in sec2_text.lower() or "chỉ dẫn" in sec2_text.lower()
+        assert "TUYỆT ĐỐI KHÔNG" in sec2_text or "tuyệt đối không" in sec2_text.lower()
+        assert "--in-place" in sec2_text
+        assert "/Sig" in sec2_text
+
+        # v1.1.0 capabilities documented in SKILL.md
+        for flag in ("--crop", "--collapse-level", "--recalibrate-offset", "content_integrity_valid", "--ocr-lang"):
+            assert flag in text, f"SKILL.md missing v1.1.0 capability documentation: {flag}"
+
+    def test_v110_us5_cross_agent_manifest_13_file_sync_ci_skill_and_schema_parity(
+        self, tmp_path: Path
+    ) -> None:
+        """T026 (US5 / FR-016): Verify agents/openai.yaml content, 13-file global sync via
+        scripts/install.ps1 (-LiteralPath), 13-entry .skill parity in CI workflow,
+        pdf-edge-cases v1.1.0 guidance, and byte-for-byte outline-schema.json parity.
+        """
+        openai_yaml = REPO_ROOT / "agents" / "openai.yaml"
+        assert openai_yaml.is_file(), "agents/openai.yaml must exist at repo root"
+        raw_yaml = openai_yaml.read_bytes()
+        assert not raw_yaml.startswith(b"\xef\xbb\xbf"), "agents/openai.yaml must be UTF-8 without BOM"
+        assert b"\r\n" not in raw_yaml, "agents/openai.yaml must use LF line endings"
+        yaml_text = raw_yaml.decode("utf-8")
+        for req in (
+            "interface:",
+            'display_name: "V-PDF Bookmark"',
+            "short_description:",
+            "default_prompt:",
+            "policy:",
+            "allow_implicit_invocation: true",
+        ):
+            assert req in yaml_text, f"Missing required field in agents/openai.yaml: {req}"
+
+        # Verify byte-for-byte parity between references/outline-schema.json and feature contract schema
+        ref_schema = REPO_ROOT / "references" / "outline-schema.json"
+        contract_schema = REPO_ROOT / "specs" / "003-v110-ecosystem-upgrades" / "contracts" / "outline-schema.json"
+        assert ref_schema.is_file() and contract_schema.is_file()
+        assert ref_schema.read_bytes() == contract_schema.read_bytes()
+
+        # Verify pdf-edge-cases.md v1.1.0 guidance (FR-002, FR-009)
+        edge_cases_md = (REPO_ROOT / "references" / "pdf-edge-cases.md").read_text(encoding="utf-8")
+        for token in ("13/15", "18/19", "3/8", "N-1", "/Identity-H", "/ToUnicode"):
+            assert token in edge_cases_md, f"references/pdf-edge-cases.md missing v1.1.0 guidance: {token}"
+
+        # Verify CI workflow packages and asserts 13 runtime files including agents/openai.yaml
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert '"agents/openai.yaml"' in ci_yml
+        assert "len(names) == 13" in ci_yml
+
+        # Verify install.ps1 copies and verifies all 13 runtime files via -LiteralPath
+        ps_exe = _find_powershell()
+        target_dir = tmp_path / "Đa tác nhân [Skill v1.1.0]" / "v-pdf-bookmark"
+        proc = subprocess.run(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(INSTALL_PS1),
+                "-TargetDir",
+                str(target_dir),
+                "-Clean",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        receipt = json.loads(proc.stdout.strip())
+        assert receipt["status"] == "OK"
+        assert receipt["files_copied"] == 13
+
+        expected_13 = [
+            "SKILL.md",
+            "scripts/vpdf_bookmark.py",
+            "scripts/_vn_encoding.py",
+            "scripts/_toc_sanitizer.py",
+            "scripts/_pdf_probe.py",
+            "scripts/_chunk_stitcher.py",
+            "scripts/_pdf_writer.py",
+            "scripts/ocr_chunk_worker.py",
+            "scripts/install.ps1",
+            "references/outline-schema.json",
+            "references/vietnamese-patterns.md",
+            "references/pdf-edge-cases.md",
+            "agents/openai.yaml",
+        ]
+        for rel in expected_13:
+            assert (target_dir / rel).is_file(), f"Missing 13-file sync target: {rel}"
+        actual_files = sorted(
+            str(p.relative_to(target_dir)).replace("\\", "/")
+            for p in target_dir.rglob("*")
+            if p.is_file()
+        )
+        assert len(actual_files) == 13
+        assert actual_files == sorted(expected_13)

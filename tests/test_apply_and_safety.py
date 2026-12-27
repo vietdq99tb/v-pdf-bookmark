@@ -1478,3 +1478,787 @@ class TestTempRootAndBoundedPruningV101:
         assert real_after - real_before == set()
 
 
+class TestV110CollapseIntegritySig7MissingPymupdfAndProtectedPaths:
+    """T012 (US2 / FR-004, FR-005, FR-007, FR-008, FR-015)."""
+
+    def test_smart_subtree_collapsing_auto_and_explicit_preserves_zoom_zero(
+        self, tmp_path: Path
+    ) -> None:
+        from _toc_sanitizer import validate_verification_receipt
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "collapse_book.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 36):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 120), f"Nội dung trang {i}", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        # 1. 30-entry 2-level outline (>25 & >=2 levels) under default --collapse-level auto -> collapse_level_applied == 1
+        entries_30 = []
+        for ch in range(1, 7):
+            base_p = (ch - 1) * 5 + 1
+            entries_30.append({"level": 1, "title": f"Chương {ch}: Nội dung", "page": base_p})
+            for sub in range(1, 5):
+                entries_30.append({"level": 2, "title": f"{ch}.{sub} Mục con", "page": base_p + sub})
+        assert len(entries_30) == 30
+
+        outline_30 = tmp_path / "outline_30.json"
+        outline_30.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_path),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": entries_30,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_auto_30 = tmp_path / "out_auto_30.pdf"
+        p_auto_30 = _run_cli("apply", "--pdf", str(pdf_path), "--outline", str(outline_30), "--out", str(out_auto_30))
+        assert p_auto_30.returncode == 0, p_auto_30.stderr + p_auto_30.stdout
+        rcpt_30 = json.loads(p_auto_30.stdout)
+        assert validate_verification_receipt(rcpt_30) == []
+        assert rcpt_30["status"] == "PASS"
+        assert rcpt_30["collapse_level_applied"] == 1
+        assert rcpt_30["zoom_inherit_valid"] is True
+        with pymupdf.open(str(out_auto_30)) as od:
+            rb = od.get_toc(simple=False)
+            assert len(rb) == 30
+            l1_nodes = [r for r in rb if r[0] == 1]
+            assert all(r[3].get("collapse") is True for r in l1_nodes)
+            assert all(float(r[3].get("zoom", 0.0)) == 0.0 for r in rb)
+
+        # Explicit --collapse-level 0 overrides auto and expands all 30 entries
+        out_exp_30 = tmp_path / "out_exp_30.pdf"
+        p_exp_30 = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_path),
+            "--outline",
+            str(outline_30),
+            "--out",
+            str(out_exp_30),
+            "--collapse-level",
+            "0",
+        )
+        assert p_exp_30.returncode == 0, p_exp_30.stderr + p_exp_30.stdout
+        rcpt_exp = json.loads(p_exp_30.stdout)
+        assert rcpt_exp["collapse_level_applied"] == 0
+        assert rcpt_exp["zoom_inherit_valid"] is True
+        with pymupdf.open(str(out_exp_30)) as od:
+            rb = od.get_toc(simple=False)
+            l1_nodes = [r for r in rb if r[0] == 1]
+            assert all(r[3].get("collapse") is False for r in l1_nodes)
+
+        # 2. 10-entry 2-level outline (<=25) under auto -> collapse_level_applied == 0 (expanded)
+        outline_10 = tmp_path / "outline_10.json"
+        outline_10.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_path),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": entries_30[:10],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_auto_10 = tmp_path / "out_auto_10.pdf"
+        p_auto_10 = _run_cli("apply", "--pdf", str(pdf_path), "--outline", str(outline_10), "--out", str(out_auto_10))
+        assert p_auto_10.returncode == 0, p_auto_10.stderr + p_auto_10.stdout
+        rcpt_10 = json.loads(p_auto_10.stdout)
+        assert rcpt_10["collapse_level_applied"] == 0
+        with pymupdf.open(str(out_auto_10)) as od:
+            l1_nodes = [r for r in od.get_toc(simple=False) if r[0] == 1]
+            assert all(r[3].get("collapse") is False for r in l1_nodes)
+
+        # 3. 30-entry 1-level flat outline (>25 but max_depth == 1) under auto -> collapse_level_applied == 0
+        outline_flat_30 = tmp_path / "outline_flat_30.json"
+        outline_flat_30.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_path),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [{"level": 1, "title": f"Mục {i}", "page": i} for i in range(1, 31)],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        p_flat = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_path),
+            "--outline",
+            str(outline_flat_30),
+            "--out",
+            str(tmp_path / "out_flat_30.pdf"),
+        )
+        assert p_flat.returncode == 0, p_flat.stderr + p_flat.stdout
+        assert json.loads(p_flat.stdout)["collapse_level_applied"] == 0
+
+        # 4. Invalid --collapse-level -> Exit Code 2
+        for bad_col in ("-1", "11", "nope"):
+            p_bad = _run_cli(
+                "apply",
+                "--pdf",
+                str(pdf_path),
+                "--outline",
+                str(outline_10),
+                "--out",
+                str(tmp_path / f"bad_col_{bad_col}.pdf"),
+                "--collapse-level",
+                bad_col,
+            )
+            assert p_bad.returncode == 2
+
+    def test_100_percent_all_pages_content_integrity_and_tampered_content_diff_exit_6(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from _pdf_writer import apply_outline_to_pdf
+        from _toc_sanitizer import validate_verification_receipt
+        from conftest import _insert_vn_text
+
+        # Build rich PDF with /PageLabels, embedded attachment, internal & URI links, and form widget
+        rich_pdf = tmp_path / "rich_integrity.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 6):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 100), f"Chương {p}: Nội dung bảo toàn tuyệt đối", fontsize=15, bold=True)
+            _insert_vn_text(pg, (72, 160), f"Đoạn văn trang {p} kiểm chứng luồng nội dung giải nén.", fontsize=11)
+        doc[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(72, 220, 220, 240), "page": 3})
+        doc[1].insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(72, 220, 240, 240), "uri": "https://example.org/spec"})
+        w = pymupdf.Widget()
+        w.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        w.field_name = "ReviewerNote"
+        w.rect = pymupdf.Rect(72, 300, 260, 330)
+        doc[2].add_widget(w)
+        doc.set_page_labels([{"startpage": 0, "prefix": "A-", "style": "D", "firstpagenum": 1}])
+        doc.embfile_add("appendix.txt", b"Vietnamese UTF-8 attachment payload", filename="appendix.txt")
+        doc.save(str(rich_pdf))
+        doc.close()
+
+        outline_p = tmp_path / "rich_outline.json"
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(rich_pdf),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "high",
+            "entries": [
+                {"level": 1, "title": "Chương 1: Nội dung bảo toàn tuyệt đối", "page": 1},
+                {"level": 1, "title": "Chương 3: Nội dung bảo toàn tuyệt đối", "page": 3},
+                {"level": 1, "title": "Chương 5: Nội dung bảo toàn tuyệt đối", "page": 5},
+            ],
+        }
+        outline_p.write_text(json.dumps(outline_doc, ensure_ascii=False), encoding="utf-8")
+
+        out_ok = tmp_path / "rich_ok.pdf"
+        p_ok = _run_cli("apply", "--pdf", str(rich_pdf), "--outline", str(outline_p), "--out", str(out_ok))
+        assert p_ok.returncode == 0, p_ok.stderr + p_ok.stdout
+        rcpt = json.loads(p_ok.stdout)
+        assert validate_verification_receipt(rcpt) == []
+        assert rcpt["status"] == "PASS"
+        assert rcpt["content_integrity_valid"] is True
+        assert rcpt["integrity_status"] in ("IDENTICAL", "RECOMPRESSED")
+        assert rcpt["hierarchy_warnings"] == []
+
+        # Tamper post-write content stream on page 5 during os.replace -> MUST trigger CONTENT_DIFF + Exit Code 6!
+        orig_replace = os.replace
+
+        def _tamper_replace(src, dst):
+            orig_replace(src, dst)
+            tdoc = pymupdf.open(str(dst))
+            tdoc[4].insert_text((72, 500), "TAMPERED CONTENT STREAM", fontname="helv", fontsize=12)
+            tampered_tmp = Path(dst).with_name("tampered_tmp.pdf")
+            tdoc.save(str(tampered_tmp))
+            tdoc.close()
+            orig_replace(str(tampered_tmp), str(dst))
+
+        monkeypatch.setattr(os, "replace", _tamper_replace)
+        src_doc = pymupdf.open(str(rich_pdf))
+        code, bad_rcpt = apply_outline_to_pdf(
+            src_doc,
+            source_pdf=rich_pdf,
+            source_sha256_before=_sha256(rich_pdf),
+            outline_doc=outline_doc,
+            encryption_audit={"is_encrypted": False, "needs_pass": False, "authenticated": True, "can_modify": True},
+            out_arg=str(tmp_path / "rich_tampered.pdf"),
+        )
+        assert code == 6
+        assert bad_rcpt["status"] == "FAIL"
+        assert bad_rcpt["content_integrity_valid"] is False
+        assert bad_rcpt["integrity_status"] == "CONTENT_DIFF"
+        assert validate_verification_receipt(bad_rcpt) == []
+
+    @pytest.mark.parametrize(
+        ("tamper_kind", "expected_warning_substr"),
+        [
+            ("remove_internal_link", "Liên kết"),
+            ("mutate_uri_link", "Liên kết"),
+            ("remove_form_widget", "biểu mẫu"),
+            ("remove_embfile", "embfiles"),
+            ("mutate_embfile", "embfiles"),
+            ("remove_page_labels", "/PageLabels"),
+            ("mutate_page_labels", "/PageLabels"),
+        ],
+    )
+    def test_post_write_tamper_links_widgets_embfiles_and_page_labels_trigger_exit_6(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        tamper_kind: str,
+        expected_warning_substr: str,
+    ) -> None:
+        """T031 (SC-004): Post-write removal or mutation of links, form widgets, embedded files,
+        and /PageLabels must each trigger FAIL + CONTENT_DIFF + schema-valid receipt + Exit Code 6.
+        """
+        from _pdf_writer import apply_outline_to_pdf
+        from _toc_sanitizer import validate_verification_receipt
+        from conftest import _insert_vn_text
+
+        rich_pdf = tmp_path / f"rich_{tamper_kind}.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 5):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 100), f"Chương {p}: Nội dung bảo toàn", fontsize=15, bold=True)
+            _insert_vn_text(pg, (72, 160), f"Đoạn văn trang {p}.", fontsize=11)
+        doc[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(72, 220, 220, 240), "page": 2})
+        doc[1].insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(72, 220, 240, 240), "uri": "https://example.org/spec"})
+        w = pymupdf.Widget()
+        w.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        w.field_name = "ReviewerNote"
+        w.rect = pymupdf.Rect(72, 300, 260, 330)
+        doc[2].add_widget(w)
+        doc.set_page_labels([{"startpage": 0, "prefix": "A-", "style": "D", "firstpagenum": 1}])
+        doc.embfile_add("appendix.txt", b"Vietnamese UTF-8 attachment payload", filename="appendix.txt")
+        doc.save(str(rich_pdf))
+        doc.close()
+
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(rich_pdf),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "high",
+            "entries": [
+                {"level": 1, "title": "Chương 1: Nội dung bảo toàn", "page": 1},
+                {"level": 1, "title": "Chương 3: Nội dung bảo toàn", "page": 3},
+            ],
+        }
+
+        orig_replace = os.replace
+
+        def _tamper_replace(src, dst):
+            orig_replace(src, dst)
+            tdoc = pymupdf.open(str(dst))
+            if tamper_kind == "remove_internal_link":
+                links = tdoc[0].get_links()
+                assert links
+                tdoc[0].delete_link(links[0])
+            elif tamper_kind == "mutate_uri_link":
+                links = tdoc[1].get_links()
+                assert links
+                tdoc[1].delete_link(links[0])
+                tdoc[1].insert_link(
+                    {"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(72, 220, 240, 240), "uri": "https://tampered.invalid/x"}
+                )
+            elif tamper_kind == "remove_form_widget":
+                page2 = tdoc[2]
+                widgets = list(page2.widgets() or [])
+                assert widgets
+                page2.delete_widget(widgets[0])
+            elif tamper_kind == "remove_embfile":
+                tdoc.embfile_del("appendix.txt")
+            elif tamper_kind == "mutate_embfile":
+                tdoc.embfile_del("appendix.txt")
+                tdoc.embfile_add("appendix.txt", b"TAMPERED PAYLOAD", filename="appendix.txt")
+            elif tamper_kind == "remove_page_labels":
+                tdoc.xref_set_key(tdoc.pdf_catalog(), "PageLabels", "null")
+            elif tamper_kind == "mutate_page_labels":
+                tdoc.set_page_labels([{"startpage": 0, "prefix": "Z-", "style": "R", "firstpagenum": 1}])
+            tampered_tmp = Path(dst).with_name(f"tampered_{tamper_kind}.pdf")
+            tdoc.save(str(tampered_tmp))
+            tdoc.close()
+            orig_replace(str(tampered_tmp), str(dst))
+
+        monkeypatch.setattr(os, "replace", _tamper_replace)
+        src_doc = pymupdf.open(str(rich_pdf))
+        code, bad_rcpt = apply_outline_to_pdf(
+            src_doc,
+            source_pdf=rich_pdf,
+            source_sha256_before=_sha256(rich_pdf),
+            outline_doc=outline_doc,
+            encryption_audit={"is_encrypted": False, "needs_pass": False, "authenticated": True, "can_modify": True},
+            out_arg=str(tmp_path / f"out_{tamper_kind}.pdf"),
+        )
+        assert code == 6
+        assert bad_rcpt["status"] == "FAIL"
+        assert bad_rcpt["content_integrity_valid"] is False
+        assert bad_rcpt["integrity_status"] == "CONTENT_DIFF"
+        assert validate_verification_receipt(bad_rcpt) == []
+        assert any(expected_warning_substr in w for w in bad_rcpt["warnings"]), bad_rcpt["warnings"]
+
+    def test_extended_7_vector_signature_detection_blocks_with_exit_4(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        # Vector 4: Catalog /Perms /DocMDP lock
+        pdf_perms = tmp_path / "sig_perms.pdf"
+        d1 = pymupdf.open()
+        _insert_vn_text(d1.new_page(), (72, 90), "Văn bản khóa /Perms /DocMDP", fontsize=13)
+        sig_x = d1.get_new_xref()
+        d1.update_object(sig_x, "<</Filter/Adobe.PPKLite>>")
+        d1.xref_set_key(d1.pdf_catalog(), "Perms", f"<</DocMDP {sig_x} 0 R>>")
+        d1.save(str(pdf_perms))
+        d1.close()
+
+        # Vector 5: /DocTimeStamp
+        pdf_ts = tmp_path / "sig_doctimestamp.pdf"
+        d2 = pymupdf.open()
+        _insert_vn_text(d2.new_page(), (72, 90), "Văn bản có dấu thời gian RFC3161", fontsize=13)
+        ts_x = d2.get_new_xref()
+        d2.update_object(ts_x, "<</Type/DocTimeStamp/SubFilter/ETSI.RFC3161>>")
+        d2.xref_set_key(d2.pdf_catalog(), "TimestampRef", f"{ts_x} 0 R")
+        d2.save(str(pdf_ts))
+        d2.close()
+
+        # Vector 6: /ByteRange + /Contents without /Type /Sig
+        pdf_br = tmp_path / "sig_byterange.pdf"
+        d3 = pymupdf.open()
+        _insert_vn_text(d3.new_page(), (72, 90), "Văn bản chứa /ByteRange + /Contents", fontsize=13)
+        br_x = d3.get_new_xref()
+        d3.update_object(br_x, "<</ByteRange[0 100 200 300]/Contents<DEADBEEF>>>")
+        d3.xref_set_key(d3.pdf_catalog(), "RawSigDict", f"{br_x} 0 R")
+        d3.save(str(pdf_br))
+        d3.close()
+
+        # Vector 7: Recursive inherited AcroForm.Fields /FT /Sig (with cycle guard)
+        pdf_inh = tmp_path / "sig_inherited_acroform.pdf"
+        d4 = pymupdf.open()
+        _insert_vn_text(d4.new_page(), (72, 90), "Văn bản kế thừa /FT /Sig trong AcroForm.Fields", fontsize=13)
+        leaf_x = d4.get_new_xref()
+        parent_x = d4.get_new_xref()
+        af_x = d4.get_new_xref()
+        d4.update_object(leaf_x, "<</T(LeafSig)/Rect[10 10 100 40]>>")
+        d4.update_object(parent_x, f"<</FT/Sig/T(GroupSig)/Kids[{leaf_x} 0 R]>>")
+        d4.update_object(af_x, f"<</Fields[{parent_x} 0 R]>>")
+        d4.xref_set_key(d4.pdf_catalog(), "AcroForm", f"{af_x} 0 R")
+        d4.save(str(pdf_inh))
+        d4.close()
+
+        cases = [
+            (pdf_perms, "has_perms_lock", True),
+            (pdf_ts, "doctimestamp_count", 1),
+            (pdf_br, "byterange_sig_count", 1),
+            (pdf_inh, "inherited_acroform_sig_count", 1),
+        ]
+        for idx, (spdf, key, expected_min) in enumerate(cases):
+            probe_out = tmp_path / f"probe_sig7_{idx}.json"
+            p_pr = _run_cli("probe", "--pdf", str(spdf), "--out", str(probe_out))
+            assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+            manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+            sa = manifest["signature_audit"]
+            assert sa["has_signature"] is True
+            if isinstance(expected_min, bool):
+                assert sa[key] is expected_min
+            else:
+                assert sa[key] >= expected_min
+            assert manifest["one_shot_eligible"] is False
+
+            outl = tmp_path / f"outline_sig7_{idx}.json"
+            outl.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "source_pdf": str(spdf),
+                        "extraction_tier": "custom",
+                        "chunked": False,
+                        "confidence": "high",
+                        "entries": [{"level": 1, "title": "Mục 1", "page": 1}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            # Without --allow-signed -> Exit Code 4
+            p_blk = _run_cli("apply", "--pdf", str(spdf), "--outline", str(outl))
+            assert p_blk.returncode == 4
+            assert json.loads(p_blk.stdout)["error_code"] == "SIGNATURE_CONSENT_REQUIRED"
+            # --in-place --allow-signed -> STILL Exit Code 4
+            p_inp = _run_cli("apply", "--pdf", str(spdf), "--outline", str(outl), "--in-place", "--allow-signed")
+            assert p_inp.returncode == 4
+
+    def test_inline_acroform_dict_with_indirect_fields_array_sig_blocks_with_exit_4(
+        self, tmp_path: Path
+    ) -> None:
+        """T033 (FR-007): Inline catalog /AcroForm dict with an indirect /Fields array xref
+        inheriting /FT /Sig must report inherited_acroform_sig_count >= 1, has_signature == True,
+        and block apply with Exit Code 4.
+        """
+        from conftest import _insert_vn_text
+
+        pdf_inline_af = tmp_path / "sig_inline_acroform_indirect_fields.pdf"
+        doc = pymupdf.open()
+        _insert_vn_text(doc.new_page(), (72, 90), "Văn bản có inline /AcroForm và indirect /Fields", fontsize=13)
+        leaf_x = doc.get_new_xref()
+        parent_x = doc.get_new_xref()
+        fields_arr_x = doc.get_new_xref()
+        doc.update_object(leaf_x, "<</T(LeafSig)/Rect[10 10 100 40]>>")
+        doc.update_object(parent_x, f"<</FT/Sig/T(GroupSig)/Kids[{leaf_x} 0 R]>>")
+        doc.update_object(fields_arr_x, f"[{parent_x} 0 R]")
+        doc.xref_set_key(doc.pdf_catalog(), "AcroForm", f"<</Fields {fields_arr_x} 0 R>>")
+        doc.save(str(pdf_inline_af))
+        doc.close()
+
+        # Verify saved PDF actually exercises the inline /AcroForm dict + indirect /Fields xref branch
+        with pymupdf.open(str(pdf_inline_af)) as chk:
+            cat = chk.pdf_catalog()
+            assert chk.xref_get_key(cat, "AcroForm")[0] == "dict"
+            assert chk.xref_get_key(cat, "AcroForm/Fields")[0] == "xref"
+
+        probe_out = tmp_path / "probe_inline_af.json"
+        p_pr = _run_cli("probe", "--pdf", str(pdf_inline_af), "--out", str(probe_out))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+        sa = manifest["signature_audit"]
+        assert sa["has_signature"] is True
+        assert sa["inherited_acroform_sig_count"] >= 1
+        assert manifest["one_shot_eligible"] is False
+
+        outl = tmp_path / "outline_inline_af.json"
+        outl.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_inline_af),
+                    "extraction_tier": "custom",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [{"level": 1, "title": "Mục 1", "page": 1}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        p_blk = _run_cli("apply", "--pdf", str(pdf_inline_af), "--outline", str(outl))
+        assert p_blk.returncode == 4
+        assert json.loads(p_blk.stdout)["error_code"] == "SIGNATURE_CONSENT_REQUIRED"
+
+        p_inp = _run_cli("apply", "--pdf", str(pdf_inline_af), "--outline", str(outl), "--in-place", "--allow-signed")
+        assert p_inp.returncode == 4
+        assert json.loads(p_inp.stdout)["error_code"] == "SIGNATURE_CONSENT_REQUIRED"
+
+    def test_missing_pymupdf_emits_structured_exit_2_json(self) -> None:
+        harness = (
+            "import builtins, runpy, sys\n"
+            "orig = builtins.__import__\n"
+            "def block(name, *a, **kw):\n"
+            "    if name == 'pymupdf' or name.startswith('pymupdf.'):\n"
+            "        raise ModuleNotFoundError(\"No module named 'pymupdf'\", name='pymupdf')\n"
+            "    return orig(name, *a, **kw)\n"
+            "builtins.__import__ = block\n"
+            f"runpy.run_path({str(CLI)!r}, run_name='__main__')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", harness],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 2
+        assert "Traceback" not in proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "ERROR"
+        assert payload["error_code"] == "INVALID_INPUT"
+        assert payload["exit_code"] == 2
+        assert payload["details"]["missing_package"] == "pymupdf"
+        assert "uv run" in payload["details"]["recovery_hint"]
+
+    def test_protected_output_path_collisions_with_outline_and_bak_rejected(
+        self, pdf_fullscreen: Path, tmp_path: Path
+    ) -> None:
+        outline_p = tmp_path / "protected_outline.json"
+        outline_p.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_fullscreen),
+                    "extraction_tier": "custom",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [{"level": 1, "title": "Slide 1", "page": 1}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        outline_bytes_before = outline_p.read_bytes()
+
+        # 1. --out == --outline MUST fail with Exit Code 2 and preserve outline.json intact
+        p_col_outl = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_fullscreen),
+            "--outline",
+            str(outline_p),
+            "--out",
+            str(outline_p),
+            "--if-exists",
+            "overwrite",
+        )
+        assert p_col_outl.returncode == 2
+        assert json.loads(p_col_outl.stdout)["error_code"] == "INVALID_INPUT"
+        assert outline_p.read_bytes() == outline_bytes_before
+
+        # 2. --out == <stem>.bak.pdf MUST fail with Exit Code 2
+        bak_path = pdf_fullscreen.with_name(f"{pdf_fullscreen.stem}.bak.pdf")
+        p_col_bak = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_fullscreen),
+            "--outline",
+            str(outline_p),
+            "--out",
+            str(bak_path),
+            "--if-exists",
+            "overwrite",
+        )
+        assert p_col_bak.returncode == 2
+        assert json.loads(p_col_bak.stdout)["error_code"] == "INVALID_INPUT"
+        assert not bak_path.exists()
+
+
+class TestV110SegmentOffsetRecalibration:
+    """T025 (US5 / FR-015)."""
+
+    def test_one_turn_recalibrate_offset_delta_and_direct_printed_page_preserves_titles(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        from vpdf_bookmark import get_temp_root
+
+        src_sha = _sha256(pdf_front_toc_roman)
+        # Initial outline with deliberately wrong offsets (Roman offset +1 instead of 0, Arabic offset +2 instead of +4)
+        entries_init = [
+            {"level": 1, "title": "Bìa sách (không số in)", "page": 1, "printed_page": None},
+            {"level": 1, "title": "Lời nói đầu", "page": 3, "printed_page": "ii"},
+            {"level": 1, "title": "Chương 1: Tổng quan về Kiến trúc", "page": 3, "printed_page": "1"},
+            {"level": 2, "title": "1.1 Khái niệm cơ bản", "page": 4, "printed_page": "2"},
+            {"level": 1, "title": "Chương 2: Thiết kế Hệ thống", "page": 8, "printed_page": "6"},
+            {"level": 1, "title": "Chương 3: Triển khai và Kiểm thử", "page": 13, "printed_page": "11"},
+        ]
+        outline_p = tmp_path / "outline_recal.json"
+        outline_p.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "source_sha256": src_sha,
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": entries_init,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Explicit delta shift: roman:-1,arabic:+2 -> Roman ii: 3-1=2, Arabic: +2 -> 5, 6, 10, 15; cover stays 1!
+        out_delta = tmp_path / "recal_delta.pdf"
+        p_delta = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_p),
+            "--out",
+            str(out_delta),
+            "--recalibrate-offset",
+            "roman:-1,arabic:+2",
+        )
+        assert p_delta.returncode == 0, p_delta.stderr + p_delta.stdout
+        rcpt_d = json.loads(p_delta.stdout)
+        assert rcpt_d["status"] == "PASS"
+        with pymupdf.open(str(out_delta)) as od:
+            toc_d = od.get_toc()
+        assert toc_d == [
+            [1, "Bìa sách (không số in)", 1],
+            [1, "Lời nói đầu", 2],
+            [1, "Chương 1: Tổng quan về Kiến trúc", 5],
+            [2, "1.1 Khái niệm cơ bản", 6],
+            [1, "Chương 2: Thiết kế Hệ thống", 10],
+            [1, "Chương 3: Triển khai và Kiểm thử", 15],
+        ]
+
+        # Cached <temp_root>\<sha256_8>\outline.json MUST be persisted with recalibrated pages & identical titles
+        sess_outline = get_temp_root() / src_sha[:8] / "outline.json"
+        assert sess_outline.is_file()
+        saved_doc = json.loads(sess_outline.read_text(encoding="utf-8"))
+        assert [e["title"] for e in saved_doc["entries"]] == [e["title"] for e in entries_init]
+        assert [e["level"] for e in saved_doc["entries"]] == [e["level"] for e in entries_init]
+        assert [e["page"] for e in saved_doc["entries"]] == [1, 2, 5, 6, 10, 15]
+
+        # 2. Direct @N recomputation from printed_page: roman=@0,arabic=@4 -> identical exact mapping directly from printed_page!
+        out_at = tmp_path / "recal_at.pdf"
+        p_at = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_p),
+            "--out",
+            str(out_at),
+            "--recalibrate-offset",
+            "roman=@0,arabic=@4",
+        )
+        assert p_at.returncode == 0, p_at.stderr + p_at.stdout
+        with pymupdf.open(str(out_at)) as od:
+            assert od.get_toc() == toc_d
+
+        # 3. Bare delta '+1' shifts ONLY Arabic entries when printed_page exists (from saved_doc: 5,6,10,15 -> 6,7,11,16)
+        out_bare = tmp_path / "recal_bare.pdf"
+        p_bare = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(sess_outline),
+            "--out",
+            str(out_bare),
+            "--recalibrate-offset",
+            "+1",
+        )
+        assert p_bare.returncode == 0, p_bare.stderr + p_bare.stdout
+        with pymupdf.open(str(out_bare)) as od:
+            assert [r[2] for r in od.get_toc()] == [1, 2, 6, 7, 11, 16]
+
+        # 4. Bare delta '-1' on outline with NO printed_page shifts ALL entries (leading-dash CLI value safe!)
+        outline_no_pp = tmp_path / "outline_no_pp.json"
+        outline_no_pp.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "extraction_tier": "body_headings",
+                    "chunked": False,
+                    "confidence": "medium",
+                    "entries": [
+                        {"level": 1, "title": "Chương 1", "page": 6},
+                        {"level": 1, "title": "Chương 2", "page": 11},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_nopp = tmp_path / "recal_nopp.pdf"
+        p_nopp = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_no_pp),
+            "--out",
+            str(out_nopp),
+            "--recalibrate-offset",
+            "-1",
+        )
+        assert p_nopp.returncode == 0, p_nopp.stderr + p_nopp.stdout
+        with pymupdf.open(str(out_nopp)) as od:
+            assert od.get_toc() == [[1, "Chương 1", 5], [1, "Chương 2", 10]]
+
+        # 5. Out-of-bounds shift or invalid syntax -> Exit Code 2 JSON
+        for bad_spec in ("arabic:+100", "arabic:-50", "bad:spec", ""):
+            p_bad = _run_cli(
+                "apply",
+                "--pdf",
+                str(pdf_front_toc_roman),
+                "--outline",
+                str(outline_p),
+                "--out",
+                str(tmp_path / "recal_bad.pdf"),
+                "--recalibrate-offset",
+                bad_spec,
+            )
+            assert p_bad.returncode == 2, f"Expected exit 2 for spec={bad_spec!r}: {p_bad.stdout}"
+            assert json.loads(p_bad.stdout)["error_code"] == "INVALID_INPUT"
+
+    @pytest.mark.parametrize(
+        "bad_entries",
+        [
+            [],
+            ["not-a-dict"],
+            [{"level": 1, "title": "Thiếu page"}],
+            [{"level": 1, "title": "Page boolean", "page": True}],
+            [{"level": 1, "title": "Page string", "page": "5"}],
+            [{"level": 1, "title": "Page zero", "page": 0}],
+            [{"level": 1, "page": 5}],
+            [{"level": 1, "title": "   ", "page": 5}],
+            [{"level": 1, "title": 123, "page": 5}],
+            [{"title": "Thiếu level", "page": 5}],
+            [{"level": True, "title": "Level boolean", "page": 5}],
+            [{"level": "1", "title": "Level string", "page": 5}],
+            [{"level": 0, "title": "Level zero", "page": 5}],
+            [{"level": 11, "title": "Level overflow", "page": 5}],
+        ],
+    )
+    def test_recalibrate_offset_malformed_outline_emits_exit_2_json_without_traceback(
+        self,
+        pdf_front_toc_roman: Path,
+        tmp_path: Path,
+        bad_entries: list,
+    ) -> None:
+        """T034 (FR-015): Malformed outline.json passed with --recalibrate-offset must emit
+        structured INVALID_INPUT JSON Exit Code 2 with zero Python traceback.
+        """
+        bad_outline = tmp_path / "malformed_recal_outline.json"
+        bad_outline.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": bad_entries,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        proc = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(bad_outline),
+            "--out",
+            str(tmp_path / "should_not_exist.pdf"),
+            "--recalibrate-offset",
+            "+1",
+        )
+        assert proc.returncode == 2, f"Expected exit 2, got {proc.returncode}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+        assert "Traceback" not in proc.stderr
+        assert "Traceback" not in proc.stdout
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "ERROR"
+        assert payload["error_code"] == "INVALID_INPUT"
+        assert payload["exit_code"] == 2
+        assert not (tmp_path / "should_not_exist.pdf").exists()
+
+

@@ -1,6 +1,6 @@
 [project]
 name = "v-pdf-bookmark"
-version = "1.0.1"
+version = "1.1.0"
 description = "Antigravity Skill for automated structure detection and safe hierarchical PDF bookmarking (Vietnamese & English)"
 requires-python = ">=3.11"
 dependencies = [

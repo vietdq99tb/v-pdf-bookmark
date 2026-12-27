@@ -49,6 +49,36 @@ NODE_ALLOWED_KEYS = frozenset(
         "warning",
     }
 )
+VALID_RECEIPT_STATUSES = frozenset({"PASS", "FAIL"})
+VALID_INTEGRITY_STATUSES = frozenset({"IDENTICAL", "RECOMPRESSED", "CONTENT_DIFF"})
+RECEIPT_REQUIRED_KEYS = frozenset(
+    {
+        "status",
+        "source_pdf",
+        "output_pdf",
+        "source_untouched",
+        "page_count_before",
+        "page_count_after",
+        "expected_bookmark_count",
+        "actual_bookmark_count",
+        "max_depth",
+        "page_mode_applied",
+        "nfc_clean",
+        "bounds_valid",
+        "zoom_inherit_valid",
+        "content_integrity_valid",
+        "integrity_status",
+    }
+)
+RECEIPT_ALLOWED_KEYS = RECEIPT_REQUIRED_KEYS | frozenset(
+    {
+        "backup_pdf",
+        "sanitizer_adjustments",
+        "collapse_level_applied",
+        "hierarchy_warnings",
+        "warnings",
+    }
+)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _LEGAL_ARTICLE_RE = re.compile(r"^\s*điều\s+\d+\b", re.IGNORECASE)
 _LEGAL_HIGHER_TIER_RE = re.compile(
@@ -211,6 +241,7 @@ def sanitize_entries(
             "level_changes": level_changes,
             "legal_budget_capped": False,
             "omitted_articles": 0,
+            "hierarchy_warnings": [],
         }
 
     # Optional Vietnamese legal adaptive node budget before final level normalization
@@ -265,6 +296,44 @@ def sanitize_entries(
         for node, fl in zip(deduped, final_levels):
             node["level"] = fl
 
+    # Non-blocking hierarchy ordering warnings (FR-012 / U12):
+    # - child pointing earlier than its active parent (page < parent.page)
+    # - sibling stepping backward relative to previous same-level sibling or preceding higher/equal node
+    hierarchy_warnings: list[str] = []
+    active_by_level: dict[int, tuple[str, int]] = {}
+    prev_node: dict[str, Any] | None = None
+    for node in deduped:
+        lvl = int(node["level"])
+        pg = int(node["page"])
+        title = str(node["title"])
+        node_warns: list[str] = []
+
+        if lvl > 1 and (lvl - 1) in active_by_level:
+            parent_title, parent_page = active_by_level[lvl - 1]
+            if pg < parent_page:
+                node_warns.append(
+                    f"Mục con '{title}' (tr. {pg}) trỏ trước mục cha '{parent_title}' (tr. {parent_page})."
+                )
+
+        prev_sib = active_by_level.get(lvl)
+        if prev_sib is not None and pg < prev_sib[1]:
+            node_warns.append(
+                f"Mục '{title}' (tr. {pg}) lùi trang so với mục anh em trước đó '{prev_sib[0]}' (tr. {prev_sib[1]})."
+            )
+        elif prev_node is not None and lvl <= int(prev_node["level"]) and pg < int(prev_node["page"]):
+            node_warns.append(
+                f"Mục '{title}' (tr. {pg}) lùi trang so với mục đứng trước '{prev_node['title']}' (tr. {prev_node['page']})."
+            )
+
+        if node_warns:
+            hierarchy_warnings.extend(node_warns)
+            if not node.get("warning"):
+                node["warning"] = "; ".join(node_warns)
+
+        active_by_level = {k: v for k, v in active_by_level.items() if k < lvl}
+        active_by_level[lvl] = (title, pg)
+        prev_node = node
+
     return deduped, {
         "adjustments": adjustments,
         "dropped_empty": dropped_empty,
@@ -274,6 +343,7 @@ def sanitize_entries(
         "level_changes": level_changes,
         "legal_budget_capped": legal_capped,
         "omitted_articles": omitted_articles,
+        "hierarchy_warnings": hierarchy_warnings,
     }
 
 
@@ -381,5 +451,93 @@ def validate_outline_document(
         warn = node.get("warning")
         if warn is not None and not isinstance(warn, str):
             errors.append(f"entries[{i}].warning must be string or null.")
+
+    return errors
+
+
+def validate_verification_receipt(receipt: Any) -> list[str]:
+    """Validate a VerificationReceipt dict against references/outline-schema.json ($defs.VerificationReceipt)."""
+    errors: list[str] = []
+    if not isinstance(receipt, dict):
+        return ["VerificationReceipt must be a JSON object."]
+
+    extra_keys = set(receipt.keys()) - RECEIPT_ALLOWED_KEYS
+    if extra_keys:
+        errors.append(f"Unexpected VerificationReceipt properties: {sorted(extra_keys)}")
+
+    missing_keys = RECEIPT_REQUIRED_KEYS - set(receipt.keys())
+    if missing_keys:
+        errors.append(f"Missing required VerificationReceipt properties: {sorted(missing_keys)}")
+
+    status = receipt.get("status")
+    if status not in VALID_RECEIPT_STATUSES:
+        errors.append(f"Field 'status' must be one of {sorted(VALID_RECEIPT_STATUSES)}, got {status!r}.")
+
+    for str_field in ("source_pdf", "output_pdf"):
+        val = receipt.get(str_field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"Field '{str_field}' must be a non-empty string.")
+
+    if "backup_pdf" in receipt:
+        bp = receipt["backup_pdf"]
+        if bp is not None and not isinstance(bp, str):
+            errors.append("Field 'backup_pdf' must be a string or null.")
+
+    for bool_field in (
+        "source_untouched",
+        "nfc_clean",
+        "bounds_valid",
+        "zoom_inherit_valid",
+        "content_integrity_valid",
+    ):
+        val = receipt.get(bool_field)
+        if not isinstance(val, bool):
+            errors.append(f"Field '{bool_field}' must be a boolean.")
+
+    for min1_field in ("page_count_before", "page_count_after"):
+        val = receipt.get(min1_field)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 1:
+            errors.append(f"Field '{min1_field}' must be an integer >= 1.")
+
+    for min0_field in ("expected_bookmark_count", "actual_bookmark_count", "max_depth"):
+        val = receipt.get(min0_field)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            errors.append(f"Field '{min0_field}' must be an integer >= 0.")
+
+    if "sanitizer_adjustments" in receipt:
+        sa = receipt["sanitizer_adjustments"]
+        if not isinstance(sa, int) or isinstance(sa, bool) or sa < 0:
+            errors.append("Field 'sanitizer_adjustments' must be an integer >= 0.")
+
+    pm = receipt.get("page_mode_applied")
+    if not isinstance(pm, str):
+        errors.append("Field 'page_mode_applied' must be a string.")
+
+    int_status = receipt.get("integrity_status")
+    if int_status not in VALID_INTEGRITY_STATUSES:
+        errors.append(
+            f"Field 'integrity_status' must be one of {sorted(VALID_INTEGRITY_STATUSES)}, got {int_status!r}."
+        )
+
+    if "collapse_level_applied" in receipt:
+        cla = receipt["collapse_level_applied"]
+        if cla is not None:
+            if not isinstance(cla, int) or isinstance(cla, bool) or not (0 <= cla <= 10):
+                errors.append("Field 'collapse_level_applied' must be an integer in 0..10 or null.")
+
+    for list_field in ("hierarchy_warnings", "warnings"):
+        if list_field in receipt:
+            arr = receipt[list_field]
+            if not isinstance(arr, list) or not all(isinstance(item, str) for item in arr):
+                errors.append(f"Field '{list_field}' must be an array of strings.")
+
+    # Cross-field consistency invariants per data-model.md
+    if status == "PASS":
+        if receipt.get("content_integrity_valid") is not True:
+            errors.append("PASS receipt requires 'content_integrity_valid' to be true.")
+        if int_status == "CONTENT_DIFF":
+            errors.append("PASS receipt cannot have 'integrity_status' == 'CONTENT_DIFF'.")
+        if receipt.get("zoom_inherit_valid") is not True:
+            errors.append("PASS receipt requires 'zoom_inherit_valid' to be true.")
 
     return errors

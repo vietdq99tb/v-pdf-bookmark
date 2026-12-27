@@ -15,12 +15,12 @@
 
 ### 1. 4-Tier Extraction Cascade
 - **Tier 1 — Clickable `LINK_GOTO` Extraction**: Reads internal ToC links directly while filtering out broken Word/WPS all-page-1 exports, self-pointing/non-monotonic links, and `CHỈ MỤC` / `INDEX` / `TÀI LIỆU THAM KHẢO` / `DANH MỤC HÌNH` / `BẢNG` pages.
-- **Tier 2 — Front & Back Printed / Visual ToC**: Automatically scans both front and back pages, disambiguating true ToCs from Indexes; handles 2-column layouts, wrapped multi-line titles, and year ranges (`2025 - 2030`) without mis-splitting years as page numbers. For image-only or garbled-OCR PDFs, `probe` emits explicit `visual_toc_check_required` / `next_action` signals routing through dual-end `96 DPI` grid discovery (`1–12` and `N-11..N`) and `>= 180 DPI` single-page visual reading before ever prompting for OCR, automatically supplementing 1 verified Level-1 node per omitted Front/Back Matter section while preserving verbatim source spelling.
-- **Tier 3 — TOC-less Body Heading Detection**: Strips running headers/footers via 10–14 page sliding windows (including recto/verso parity), filters rotated watermarks (`abs(dir[1]) > 0.05`), captions (`Hình`/`Bảng`/`Figure`/`Table`), and small-delta unbolded body prose, and calibrates modal body font sizes locally per sub-document reset span.
-- **Tier 4 — Scanned PDF Triage & Opt-In Local OCR**: Short scanned PDFs (`<= 30` pages) use visual sampling; heavy TOC-less scanned PDFs (`> 30` pages) hard-stop with an explicit 3-option consent prompt (zero silent downloads). When approved, `scripts/ocr_chunk_worker.py` runs in an isolated Python `3.12` PEP 723 environment (`uv run --python 3.12`) with SHA-256 caching under `%LOCALAPPDATA%\v-pdf-bookmark\cache\`.
+- **Tier 2 — Front & Back Printed / Visual ToC**: Automatically scans both front and back pages, disambiguating true ToCs from Indexes (including mid-page splitting of shared `MỤC LỤC` + `DANH MỤC HÌNH`/`INDEX` pages, right-aligned folio rails, decimal/percentage/currency guards, contiguous ToC seed-cluster expansion, 2-column layouts, wrapped multi-line titles, and year ranges `2025 - 2030`). For scanned PDFs (detected reliably via middle-band `[0.15h, 0.85h]` anti-blurb sampling) or broken `/Identity-H` missing `/ToUnicode` / fake-OCR layers, `probe` emits explicit `visual_toc_check_required` / `next_action` signals routing through dual-end opaque RGB `96 DPI` grid discovery (`1–12` and `N-11..N`) and `>= 180 DPI` single-page visual reading (with optional `--crop left,top,width,height` zooming) before ever prompting for OCR, automatically supplementing 1 verified Level-1 node per omitted Front/Back Matter section while preserving verbatim source spelling.
+- **Tier 3 — TOC-less Body Heading Detection**: Strips running headers/footers via 10–14 page sliding windows (including recto/verso parity), filters rotated watermarks (`abs(dir[1]) > 0.05`), captions (`Hình`/`Bảng`/`Figure`/`Table`), `> 36pt` decorative rules, same-baseline table cells, and small-delta unbolded body prose; deduplicates `<= 4pt` bold-shadow spans (preserving stacked Vietnamese diacritics & legacy fonts), merges inline sub/superscripts, joins compatible 2-line wrapped headings, extracts running-header inline page resets, and calibrates modal body font sizes locally per sub-document reset span.
+- **Tier 4 — Scanned PDF Triage & Opt-In Local OCR**: Short scanned PDFs (`<= 30` pages) use visual sampling; heavy TOC-less scanned PDFs (`> 30` pages) hard-stop with an explicit 3-option consent prompt (zero silent downloads). When approved, `scripts/ocr_chunk_worker.py` runs in an isolated PEP 723 environment (`rapidocr>=3.0` with v1.x fallback, default `--ocr-lang latin` for Vietnamese/English, bounded `--max-threads`, opaque small-page `native_dpi` upscaling, atomic 10-page `.partial.json` crash-resume checkpoints, `180°` low-confidence rotation retry, and SHA-256 caching under `%LOCALAPPDATA%\v-pdf-bookmark\cache\`).
 
 ### 2. Multi-Anchor Page Offset Calibration & Recognition-Only Chunking
-- Solves **Roman front-matter (`roman`)**, **constant offsets (`constant`)**, **2-up spreads (`spread_2up`, `scale=0.5`)**, and **mid-book drift / concatenated page resets (`piecewise_reset`)** using distributed anchor verification.
+- Solves **Roman front-matter (`roman`)**, **constant offsets (`constant`)**, **2-up spreads (`spread_2up`, `scale=0.5`)**, and **mid-book drift / concatenated page resets (`piecewise_reset`)** using multi-signal distributed anchor verification (auxiliary viewer `/PageLabels` corroboration, 2–3 line wrapped heading joins, `displayHeading` boost, attribution/table/chrome penalties, similarity-weighted segment voting, per-entry `> 1` page drift warnings, and dense `>= 3`-hit leaderless ToC exclusion).
 - Automatically splits `> 80`-page TOC-less PDFs (`60p + 3p` overlap) and `<= 80`-page concatenated reset-to-1 PDFs (boundary-aware overlapping windows) for **recognition only**, reconciles tiers globally via `stitch-chunks` (deduplicating overlap windows and promoting reset boundaries to Level 1), and applies the final outline **once atomically** onto the intact source PDF — never physically splitting or merging user PDFs.
 
 ### 3. Vietnamese Typography Fidelity & Adaptive Legal Budget
@@ -29,12 +29,13 @@
 - **Stack-preserving hierarchy normalizer**: Guarantees root Level 1, max `+1` depth step, and sibling preservation (`[1, 3, 3, 2] -> [1, 2, 2, 2]`).
 - **Adaptive ~250-node Vietnamese legal budget**: Keeps every `Điều` when no higher tiers (`Phần`/`Chương`/`Mục`) exist or total nodes `<= 250`; caps above `Điều` only when higher tiers exist and total nodes `> 250` (overridable via `--legal-budget 0` or `--max-depth`).
 
-### 4. Non-Destructive PDF Safety Gates & Round-Trip Verification
-- **Atomic default output**: Writes `<stem>_bookmarked.pdf` via `<out>.tmp.<pid>` + `os.replace`, leaving the original PDF byte-for-byte untouched. Supports `--if-exists suffix|overwrite|error` and forbids `--out == --pdf` unless `--in-place` is passed (which creates a SHA-256 verified `<stem>.bak.pdf`).
-- **3-Layer Digital Signature (`/Sig`) Guard**: Detects AcroForm signatures, `/Sig` widgets, and `/ByteRange` markers (Exit Code `4`); forbids `--in-place` even when `--allow-signed` is used for a copy.
+### 4. Non-Destructive PDF Safety Gates & 100% Full-Document Verification
+- **Atomic default output & protected-path guard**: Writes `<stem>_bookmarked.pdf` via `<out>.tmp.<pid>` + `os.replace`, leaving the original PDF byte-for-byte untouched. Supports `--if-exists suffix|overwrite|error`, forbids `--out` colliding with `--pdf` (unless `--in-place`, which creates a SHA-256 verified `<stem>.bak.pdf`), `--outline`, or `<stem>.bak.pdf`.
+- **7-Vector Digital Signature (`/Sig`) Guard**: Detects `/SigFlags`, signature widgets, `/Sig` xrefs, catalog `/Perms` locks, `/DocTimeStamp`, `/ByteRange` + `/Contents`, and cycle-safe recursive inherited `AcroForm.Fields` `/FT /Sig` (Exit Code `4`); forbids `--in-place` even when `--allow-signed` is used for a copy.
+- **Indirect Prompt-Injection Defense & Missing-Dependency Guard**: Treats all PDF text, existing bookmark titles, metadata, links, and rendered images strictly as untrusted document data; emits structured `INVALID_INPUT` JSON (`Exit Code 2`) with a `uv run` recovery hint if `pymupdf` is missing.
 - **Password & Permission Gate**: Authenticates via `--password-env` with zero password logging (Exit Code `3`), preserves existing encryption by default via `PDF_ENCRYPT_KEEP`, and requires explicit `--allow-unlock-copy` (with a visible warning) if writing an unencrypted copy.
-- **Reader-Safe Destinations & Post-Write Verification**: Writes page-level destinations (`zoom == 0` verified across `0°/90°/180°/270°` rotated and cropped pages), sets `/PageMode /UseOutlines` only when unset/`UseNone` (preserving `/FullScreen`, etc.), catches `WinError 32` open-file locks (Exit Code `5`), and runs mandatory PyMuPDF round-trip verification (`VerificationReceipt`, Exit Code `6` on mismatch).
-- **1-Turn Refinement & Bounded Temp Cleanup**: Persists `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` (overridable via `VPDF_TEMP_DIR`) for instant follow-up edits from the untouched source PDF, cleans temporary PNGs/chunks after `PASS`, prunes stale sibling sessions (`<= 20` LRU, `<= 14` days TTL) while protecting concurrent `< 1h` `job_*` directories, and leaves zero clutter in user PDF directories.
+- **Smart Subtree Collapsing & 100% All-Pages Content Integrity**: Supports `--collapse-level auto|0|1..10` (auto-collapsing Level 2+ under Level 1 when `> 25` entries and `>= 2` levels while preserving `zoom == 0` across `0°/90°/180°/270°` rotated and cropped pages), deep `existing_toc` quality auditing (zero false positives on valid page-level outlines), safe `/PageMode /UseOutlines`, `WinError 32` lock handling (Exit Code `5`), and mandatory **100% all-pages round-trip verification** (`VerificationReceipt` checking decoded content streams `stream_dec`, geometry/rotation, links, widgets, `/PageLabels`, embedded files, and encryption — distinguishing `IDENTICAL`/`RECOMPRESSED` from `CONTENT_DIFF` Exit Code `6`).
+- **1-Turn Refinement, `--recalibrate-offset` & Bounded Temp Cleanup**: Persists `%TEMP%\v-pdf-bookmark\<sha256_8>\outline.json` (overridable via `VPDF_TEMP_DIR`) for instant follow-up edits or 1-turn segment-aware offset shifts (`--recalibrate-offset "roman=@0,arabic=@4"` / `"arabic:+2"` preserving 100% verbatim titles) from the untouched source PDF, cleans temporary PNGs/chunks after `PASS`, prunes stale sibling sessions (`<= 20` LRU, `<= 14` days TTL) while protecting concurrent `< 1h` `job_*` directories, and leaves zero clutter in user PDF directories.
 
 ---
 
@@ -52,7 +53,7 @@ git clone https://github.com/vietdq99tb/v-pdf-bookmark.git
 cd v-pdf-bookmark
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Clean
 ```
-*(Installs runtime files into `$HOME\.gemini\config\skills\v-pdf-bookmark\`.)*
+*(Installs all 13 runtime files — including `agents/openai.yaml` — into `$HOME\.gemini\config\skills\v-pdf-bookmark\`.)*
 
 ### Option 3 — Offline `.skill` Archive (GitHub Releases)
 Download `v-pdf-bookmark.skill` from the [latest GitHub Release](https://github.com/vietdq99tb/v-pdf-bookmark/releases/latest) and extract into your skills directory:
@@ -78,11 +79,11 @@ All subcommands emit structured UTF-8 JSON to `stdout` and use deterministic exi
 
 | Subcommand | Purpose |
 | :--- | :--- |
-| `probe` | Audits metadata, `/Sig`, encryption/permissions, existing TOC, `TextLayerHealth`, Tier 1/2/3 candidates, and `chunk_plan` (supports `--pages` for chunked passes & `--password-env`). |
-| `render-pages` | Renders contact-sheet `grid` (`96 DPI`) or high-clarity `single` (`>= 180 DPI`) PNGs into `%TEMP%\v-pdf-bookmark\` for visual ToC / visual anchor inspection. |
-| `verify-anchors` | Calibrates printed-to-PDF page offsets (`roman`, `constant`, `spread_2up`, `piecewise_reset`) and detects anomalies across distributed anchors. |
+| `probe` | Audits metadata, 7-vector `/Sig`, encryption/permissions, deep `existing_toc` (`quality_flags`), `TextLayerHealth`, `page_sizes`, Tier 1/2/3 candidates, and `chunk_plan` (supports open-ended `--pages` & `--password-env`). |
+| `render-pages` | Renders opaque RGB contact-sheet `grid` (`96 DPI`) or high-clarity `single` (`>= 180 DPI`) PNGs with optional normalized `--crop left,top,width,height` and open-ended `--pages` into `%TEMP%\v-pdf-bookmark\`. |
+| `verify-anchors` | Calibrates printed-to-PDF page offsets (`roman`, `constant`, `spread_2up`, `piecewise_reset`) using multi-signal scoring + auxiliary `/PageLabels` corroboration and surfaces per-entry `> 1` page drift warnings. |
 | `stitch-chunks` | Merges overlapping `RecognitionChunk` JSONs, deduplicates overlap zones, reconciles global heading tiers, promotes reset boundaries to L1, and outputs a sanitized `BookmarkOutlineDocument` (supports `--password-env`). |
-| `apply` | Validates outline schema & source SHA-256 binding, enforces `/Sig` & encryption gates, writes atomically, sets safe `/PageMode /UseOutlines`, runs mandatory round-trip verification, and cleans temp files after `PASS`. |
+| `apply` | Validates outline schema & source SHA-256 binding, supports `--collapse-level` and 1-turn `--recalibrate-offset`, enforces 7-vector `/Sig`, encryption & protected-path gates, writes atomically, sets safe `/PageMode /UseOutlines`, runs 100% all-pages integrity round-trip verification, and cleans temp files after `PASS`. |
 
 ### Deterministic Exit Codes
 | Code | Meaning |
@@ -100,22 +101,24 @@ All subcommands emit structured UTF-8 JSON to `stdout` and use deterministic exi
 
 ```text
 v-pdf-bookmark/
-├── SKILL.md                       # Antigravity agent skill runbook & interaction contract
-├── pyproject.toml                 # Core & dev dependency configuration
+├── SKILL.md                       # Cross-agent skill runbook & prompt-injection safety contract
+├── agents/
+│   └── openai.yaml                # Cross-agent metadata manifest (13 runtime files total)
+├── pyproject.toml                 # Core & dev dependency configuration (v1.1.0)
 ├── scripts/
 │   ├── vpdf_bookmark.py           # Unified PEP 723 CLI entrypoint
 │   ├── _vn_encoding.py            # Per-span TCVN3/VNI decoder, NFC cleaner & TextLayerHealth
-│   ├── _toc_sanitizer.py          # Stack normalizer, ~250 legal budget & JSON schema validator
-│   ├── _pdf_probe.py              # Security/sig audit, Tier 1/2/3 extractors & chunk planner
-│   ├── _chunk_stitcher.py         # Multi-anchor offset solver & global chunk stitcher
-│   ├── _pdf_writer.py             # Atomic PDF outline writer & round-trip verifier
-│   ├── ocr_chunk_worker.py        # Isolated opt-in Python 3.12 RapidOCR chunk worker
-│   └── install.ps1                # -LiteralPath-hardened Windows PowerShell global installer
+│   ├── _toc_sanitizer.py          # Stack normalizer, hierarchy warnings, ~250 legal budget & schema validator
+│   ├── _pdf_probe.py              # 7-vector /Sig & deep TOC audits, Tier 1/2/3 extractors, --crop & chunk planner
+│   ├── _chunk_stitcher.py         # Multi-signal anchor offset solver & global chunk stitcher
+│   ├── _pdf_writer.py             # Smart collapsing, 100% content-stream verifier & 1-turn recalibrator
+│   ├── ocr_chunk_worker.py        # Isolated opt-in RapidOCR (LangRec.LATIN, resumable, 180° retry) worker
+│   └── install.ps1                # -LiteralPath-hardened Windows PowerShell 13-file global installer
 ├── references/
 │   ├── outline-schema.json        # Canonical JSON Schema (Draft 2020-12)
 │   ├── vietnamese-patterns.md     # Vietnamese legal/academic heading & budget patterns
-│   └── pdf-edge-cases.md          # Edge-case playbook (offsets, scans, locks, signatures)
-└── tests/                         # 110 synthetic pytest tests + pypdf cross-reader checks
+│   └── pdf-edge-cases.md          # Edge-case playbook (offsets, scans, locks, 7-vector signatures)
+└── tests/                         # 164 synthetic pytest tests + pypdf cross-reader checks
 ```
 
 Run the full synthetic test suite (zero copyrighted PDFs required; all fixtures are generated programmatically in `tmp_path`):

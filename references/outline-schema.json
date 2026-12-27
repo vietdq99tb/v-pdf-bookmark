@@ -22,7 +22,7 @@
         "title": {
           "type": "string",
           "minLength": 1,
-          "description": "Clean Unicode NFC bookmark title free of control characters, dot-leaders, and stray trailing page numbers."
+          "description": "Clean Unicode NFC bookmark title free of control characters, dot-leaders, scanner bullets, and stray trailing page numbers."
         },
         "page": {
           "type": "integer",
@@ -31,7 +31,7 @@
         },
         "printed_page": {
           "type": ["string", "null"],
-          "description": "Original printed page label (e.g., 'i', 'iv', '12') for audit and preview display."
+          "description": "Original printed page label (e.g., 'i', 'iv', '12') for audit, preview display, and 1-turn offset recalibration."
         },
         "anchor_verified": {
           "type": ["boolean", "null"],
@@ -39,7 +39,7 @@
         },
         "warning": {
           "type": ["string", "null"],
-          "description": "Optional human-readable warning flagging uncertain page match or anomaly."
+          "description": "Optional human-readable warning flagging uncertain page match, offset disagreement, or hierarchy anomaly."
         }
       }
     },
@@ -122,7 +122,9 @@
         "page_mode_applied",
         "nfc_clean",
         "bounds_valid",
-        "zoom_inherit_valid"
+        "zoom_inherit_valid",
+        "content_integrity_valid",
+        "integrity_status"
       ],
       "properties": {
         "status": {
@@ -143,6 +145,26 @@
         "nfc_clean": { "type": "boolean" },
         "bounds_valid": { "type": "boolean" },
         "zoom_inherit_valid": { "type": "boolean" },
+        "content_integrity_valid": {
+          "type": "boolean",
+          "description": "True iff 100% of pages' decoded content streams, geometry/rotation, links, widgets, and document-level /PageLabels, embedded files, and encryption state match pre-save snapshot."
+        },
+        "integrity_status": {
+          "type": "string",
+          "enum": ["IDENTICAL", "RECOMPRESSED", "CONTENT_DIFF"],
+          "description": "IDENTICAL (raw + decoded match), RECOMPRESSED (decoded + facets match under deflate recompression), or CONTENT_DIFF (verification failure)."
+        },
+        "collapse_level_applied": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Effective subtree collapse level written to PDF outline (0 = expanded all, 1 = level-2+ collapsed under level-1)."
+        },
+        "hierarchy_warnings": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Non-blocking warnings for child-before-parent or backward-sibling page ordering."
+        },
         "warnings": {
           "type": "array",
           "items": { "type": "string" }

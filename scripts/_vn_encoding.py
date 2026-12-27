@@ -7,6 +7,7 @@ Implements TextLayerHealth fields per specs/001-auto-pdf-bookmark/data-model.md.
 from __future__ import annotations
 
 import re
+import statistics
 import unicodedata
 from typing import Any
 
@@ -170,9 +171,13 @@ _FONT_SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
 _UNICODE_WS_RE = re.compile(r"[\u00a0\u1680\u2000-\u200b\u202f\u205f\u3000\ufeff]")
 _CONTROL_WS_RE = re.compile(r"[\r\n\t]+")
 _CONTROL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-# Dot leaders & trailing page numbers (Arabic or Roman) after leaders or >=2 spaces
+_LITERAL_ESCAPE_RE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})")
+_SCANNER_BULLET_CHARS = "\u2219\u00b7\u2022\u25cf\u25aa"
+_SCANNER_BULLET_TRAIL_RE = re.compile(rf"\s*[{_SCANNER_BULLET_CHARS}]+\s*$")
+_SCANNER_BULLET_INTERIOR_RUN_RE = re.compile(rf"\s*[{_SCANNER_BULLET_CHARS}]{{2,}}\s*")
+# Dot / scanner-bullet leaders & trailing page numbers (Arabic or Roman) after leaders or >=2 spaces
 _LEADER_AND_PAGE_RE = re.compile(
-    r"(?:\s*(?:\.{2,}|\u2026+|(?:\.\s+){2,}\.?|-{4,}|_{3,})\s*(?:[ivxlcdmIVXLCDM]{1,7}|\d{1,5})?\s*)$"
+    rf"(?:\s*(?:\.{{2,}}|\u2026+|(?:\.\s+){{2,}}\.?|[{_SCANNER_BULLET_CHARS}]{{2,}}|(?:[{_SCANNER_BULLET_CHARS}]\s+){{2,}}[{_SCANNER_BULLET_CHARS}]?|-{{4,}}|_{{3,}})\s*(?:[ivxlcdmIVXLCDM]{{1,7}}|\d{{1,5}})?\s*)$"
 )
 _SPACED_TRAILING_PAGE_RE = re.compile(r"\s{2,}(?:[ivxlcdmIVXLCDM]{1,6}|\d{1,4})\s*$")
 _YEAR_RANGE_END_RE = re.compile(r"(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}\s*$")
@@ -269,19 +274,24 @@ def strip_vietnamese_diacritics(text: str) -> str:
 
 
 def clean_title(text: str) -> str:
-    """Clean a bookmark/ToC title while preserving NFC and uppercase acronyms (UBND/HĐQT)."""
+    """Clean a bookmark/ToC title while preserving NFC, verbatim spelling, and acronyms (UBND/HĐQT)."""
     if not text:
         return ""
     s = _UNICODE_WS_RE.sub(" ", text)
     s = _CONTROL_WS_RE.sub(" ", s)
+    s = _LITERAL_ESCAPE_RE.sub("", s)
     s = _CONTROL_STRIP_RE.sub("", s)
     s = unicodedata.normalize("NFC", s).strip()
 
-    # Repeatedly strip dot-leaders + trailing page labels (preserving year ranges)
+    # Repeatedly strip dot/scanner-bullet leaders + trailing page labels (preserving year ranges)
     while True:
         new_s = _LEADER_AND_PAGE_RE.sub("", s).strip()
         if new_s != s:
             s = new_s
+            continue
+        new_sb = _SCANNER_BULLET_TRAIL_RE.sub("", s).strip()
+        if new_sb != s:
+            s = new_sb
             continue
         if not _YEAR_RANGE_END_RE.search(s):
             new_s2 = _SPACED_TRAILING_PAGE_RE.sub("", s).strip()
@@ -290,10 +300,42 @@ def clean_title(text: str) -> str:
                 continue
         break
 
-    # Collapse interior multi-spaces and strip lingering trailing separator dots
+    # Remove consecutive interior scanner-bullet runs (e.g., "Chương 4 ∙∙ Phân tích")
+    s = _SCANNER_BULLET_INTERIOR_RUN_RE.sub(" ", s)
+    # Collapse interior multi-spaces and strip lingering trailing separator dots/bullets
     s = re.sub(r"\s{2,}", " ", s).strip()
-    s = re.sub(r"\s*(?:\.{2,}|\u2026+)\s*$", "", s).strip()
+    s = re.sub(rf"\s*(?:\.{{2,}}|\u2026+|[{_SCANNER_BULLET_CHARS}]+)\s*$", "", s).strip()
     return unicodedata.normalize("NFC", s)
+
+
+def _is_safe_script_char(ch: str) -> bool:
+    """Return True if ch belongs to standard Latin/Vietnamese, punctuation, math, symbol, or CJK blocks."""
+    cp = ord(ch)
+    return (
+        (0x0020 <= cp <= 0x024F)  # Basic Latin, Latin-1 Supplement, Latin Extended-A/B
+        or (0x02B0 <= cp <= 0x036F)  # Spacing Modifier Letters, Combining Diacritical Marks
+        or (0x1E00 <= cp <= 0x1EFF)  # Latin Extended Additional (Vietnamese precomposed)
+        or (0x2000 <= cp <= 0x20CF)  # General Punctuation, Super/Subscripts, Currency
+        or (0x2100 <= cp <= 0x23FF)  # Letterlike, Number Forms, Arrows, Math, Misc Technical
+        or (0x2460 <= cp <= 0x26FF)  # Enclosed Alphanumerics, Box Drawing, Geometric, Symbols
+        or (0x2C60 <= cp <= 0x2C7F)  # Latin Extended-C
+        or (0x3000 <= cp <= 0x303F)  # CJK Symbols and Punctuation
+        or (0x4E00 <= cp <= 0x9FFF)  # CJK Unified Ideographs
+        or (0xA720 <= cp <= 0xA7FF)  # Latin Extended-D
+        or (0xFB00 <= cp <= 0xFB06)  # Latin Presentation Ligatures (fi, fl, ...)
+        or (0xFF00 <= cp <= 0xFFEF)  # Halfwidth and Fullwidth Forms
+    )
+
+
+def score_exotic_script(text: str) -> float:
+    """Compute proportion [0.0, 1.0] of non-whitespace chars outside safe Latin/VN/CJK/symbol blocks."""
+    if not text:
+        return 0.0
+    non_ws = [ch for ch in text if not ch.isspace()]
+    if not non_ws:
+        return 0.0
+    exotic = sum(1 for ch in non_ws if not _is_safe_script_char(ch))
+    return round(exotic / len(non_ws), 4)
 
 
 def score_mojibake(text: str) -> float:
@@ -391,6 +433,117 @@ def extract_page_decoded_text(page: pymupdf.Page) -> tuple[str, set[str]]:
     return "\n".join(lines_out), legacy_found
 
 
+def _sample_health_page_indices(page_count: int, max_samples: int = 30) -> list[int]:
+    """Sample page indices for TextLayerHealth excluding final 2 pages when page_count >= 5 (FR-001)."""
+    effective_count = page_count - 2 if page_count >= 5 else page_count
+    if effective_count <= 0:
+        return []
+    if effective_count <= max_samples:
+        return list(range(effective_count))
+    indices: set[int] = set()
+    for i in range(min(6, effective_count)):
+        indices.add(i)
+    for i in range(max(0, effective_count - 6), effective_count):
+        indices.add(i)
+    remaining = max_samples - len(indices)
+    if remaining > 0:
+        step = effective_count / (remaining + 1)
+        for k in range(1, remaining + 1):
+            indices.add(min(effective_count - 1, int(round(k * step))))
+    return sorted(indices)
+
+
+def _extract_middle_band_text(
+    page: pymupdf.Page,
+    *,
+    y_lo_ratio: float = 0.15,
+    y_hi_ratio: float = 0.85,
+) -> str:
+    """Extract decoded text strictly inside the vertical middle band [y_lo_ratio*h, y_hi_ratio*h]."""
+    rect = page.rect
+    h = float(rect.height)
+    if h <= 0:
+        return ""
+    y_lo = float(rect.y0) + h * y_lo_ratio
+    y_hi = float(rect.y0) + h * y_hi_ratio
+    lines_out: list[str] = []
+    text_dict = page.get_text("dict")
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            lbbox = line.get("bbox")
+            if lbbox:
+                mid_y = (float(lbbox[1]) + float(lbbox[3])) * 0.5
+                if mid_y < y_lo or mid_y > y_hi:
+                    continue
+            parts: list[str] = []
+            for span in line.get("spans", []):
+                raw = span.get("text", "")
+                if raw:
+                    parts.append(decode_span_text(raw, span.get("font", "")))
+            line_text = "".join(parts).strip()
+            if line_text:
+                lines_out.append(line_text)
+    return "\n".join(lines_out)
+
+
+def _count_missing_tounicode_identity_fonts(
+    doc: pymupdf.Document,
+    indices: list[int],
+) -> int:
+    """Count distinct /Identity-H or /Identity-V fonts lacking /ToUnicode across sampled pages (FR-002)."""
+    missing_xrefs: set[int] = set()
+    checked_xrefs: set[int] = set()
+    for idx in indices:
+        if idx < 0 or idx >= doc.page_count:
+            continue
+        page = doc[idx]
+        try:
+            fonts = page.get_fonts(full=True) or []
+        except Exception:
+            continue
+        for f_info in fonts:
+            if not f_info:
+                continue
+            xref = int(f_info[0]) if len(f_info) > 0 else 0
+            if xref <= 0 or xref in checked_xrefs:
+                continue
+            checked_xrefs.add(xref)
+            enc = str(f_info[5] or "").lstrip("/") if len(f_info) > 5 else ""
+            if not enc:
+                try:
+                    ek, ev = doc.xref_get_key(xref, "Encoding")
+                    if ek == "name":
+                        enc = str(ev).lstrip("/")
+                except Exception:
+                    pass
+            if enc not in ("Identity-H", "Identity-V"):
+                continue
+            try:
+                tk, _tv = doc.xref_get_key(xref, "ToUnicode")
+            except Exception:
+                continue
+            if tk != "null":
+                continue
+            # Also verify descendant CIDFonts do not carry /ToUnicode
+            has_desc_tounicode = False
+            try:
+                dk, dv = doc.xref_get_key(xref, "DescendantFonts")
+                if dk in ("array", "xref") and isinstance(dv, str):
+                    for m in re.finditer(r"(\d+)\s+0\s+R", dv):
+                        dxref = int(m.group(1))
+                        dtk, _dtv = doc.xref_get_key(dxref, "ToUnicode")
+                        if dtk != "null":
+                            has_desc_tounicode = True
+                            break
+            except Exception:
+                pass
+            if not has_desc_tounicode:
+                missing_xrefs.add(xref)
+    return len(missing_xrefs)
+
+
 def assess_text_layer_health(
     doc: pymupdf.Document,
     sample_pages: list[int] | None = None,
@@ -401,13 +554,17 @@ def assess_text_layer_health(
         return {
             "classification": "scanned_image_only",
             "avg_chars_per_page": 0.0,
+            "median_middle_chars": 0.0,
+            "missing_tounicode_font_count": 0,
+            "exotic_script_ratio": 0.0,
             "legacy_fonts_detected": [],
             "mojibake_ratio": 0.0,
             "full_page_image_ratio": 0.0,
         }
 
-    indices = sample_pages if sample_pages is not None else _sample_page_indices(page_count)
+    indices = sample_pages if sample_pages is not None else _sample_health_page_indices(page_count)
     total_chars = 0
+    middle_char_counts: list[int] = []
     full_img_pages = 0
     legacy_fonts: set[str] = set()
     decoded_chunks: list[str] = []
@@ -422,19 +579,39 @@ def assess_text_layer_health(
         total_chars += char_count
         if text:
             decoded_chunks.append(text)
+
+        mid_text = _extract_middle_band_text(page)
+        middle_char_counts.append(len(re.sub(r"\s+", "", mid_text)))
+
         if _page_full_image_coverage(page) >= 0.85:
             full_img_pages += 1
 
-    sampled_n = max(1, len(indices))
+    # Also scan final 2 pages for legacy VN fonts so back-of-book TCVN3/VNI ToCs remain detected
+    if sample_pages is None and page_count >= 5:
+        for tail_idx in (page_count - 2, page_count - 1):
+            if tail_idx not in indices:
+                _, tail_legacy = extract_page_decoded_text(doc[tail_idx])
+                legacy_fonts.update(tail_legacy)
+
+    sampled_n = max(1, len(middle_char_counts))
     avg_chars = round(total_chars / sampled_n, 2)
+    median_middle_chars = round(float(statistics.median(middle_char_counts)) if middle_char_counts else 0.0, 2)
     full_img_ratio = round(full_img_pages / sampled_n, 4)
     combined_text = "\n".join(decoded_chunks)
     mojibake = score_mojibake(combined_text)
+    missing_tounicode_font_count = _count_missing_tounicode_identity_fonts(doc, indices)
+    exotic_script_ratio = score_exotic_script(combined_text)
 
-    if avg_chars < 15.0 and (full_img_ratio >= 0.5 or avg_chars < 5.0):
-        classification = "scanned_image_only"
-    elif (full_img_ratio >= 0.85 and mojibake >= 0.15) or mojibake >= 0.30:
+    if (
+        (full_img_ratio >= 0.85 and mojibake >= 0.15)
+        or mojibake >= 0.30
+        or (missing_tounicode_font_count > 0 and exotic_script_ratio > 0.15)
+    ):
         classification = "hybrid_fake_ocr"
+    elif median_middle_chars < 15.0 and (
+        full_img_ratio >= 0.5 or (avg_chars < 5.0 and median_middle_chars < 5.0)
+    ):
+        classification = "scanned_image_only"
     elif legacy_fonts:
         classification = "digital_legacy_vn"
     else:
@@ -443,6 +620,9 @@ def assess_text_layer_health(
     return {
         "classification": classification,
         "avg_chars_per_page": avg_chars,
+        "median_middle_chars": median_middle_chars,
+        "missing_tounicode_font_count": missing_tounicode_font_count,
+        "exotic_script_ratio": exotic_script_ratio,
         "legacy_fonts_detected": sorted(legacy_fonts),
         "mojibake_ratio": mojibake,
         "full_page_image_ratio": full_img_ratio,

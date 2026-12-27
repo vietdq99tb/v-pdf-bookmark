@@ -7,16 +7,18 @@ and contracts/outline-schema.json.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
+import re
 import shutil
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pymupdf
 
-from _pdf_probe import audit_signatures, get_page_mode
+from _pdf_probe import audit_signatures, get_page_labels_safe, get_page_mode, parse_roman
 from _toc_sanitizer import sanitize_entries, validate_outline_document
 
 
@@ -53,14 +55,309 @@ def _is_pdf_encrypted_file(pdf_path: Path) -> bool:
         return False
 
 
+def resolve_collapse_level(
+    collapse_level: str | int | None,
+    toc_list: Sequence[Sequence[Any]],
+) -> int:
+    """Resolve effective PyMuPDF set_toc(collapse=...) level (0=expanded all, 1..10=collapse depth).
+
+    Under 'auto' (default): returns 1 iff len(toc_list) > 25 and max_depth >= 2, else 0 (FR-004).
+    """
+    if collapse_level is None or (isinstance(collapse_level, str) and collapse_level.strip().lower() == "auto"):
+        max_depth = max((int(item[0]) for item in toc_list), default=0)
+        return 1 if (len(toc_list) > 25 and max_depth >= 2) else 0
+
+    if isinstance(collapse_level, bool):
+        raise ValueError("Tham số --collapse-level phải là 'auto' hoặc số nguyên từ 0 đến 10.")
+
+    try:
+        parsed = int(str(collapse_level).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Tham số --collapse-level không hợp lệ ({collapse_level!r}); cần 'auto' hoặc số nguyên 0..10."
+        ) from exc
+
+    if not (0 <= parsed <= 10):
+        raise ValueError(
+            f"Tham số --collapse-level phải nằm trong đoạn 0..10 (nhận được {parsed})."
+        )
+    return parsed
+
+
+_RECAL_BARE_DELTA_RE = re.compile(r"^([+-]?\d+)$")
+_RECAL_SEG_DELTA_RE = re.compile(r"^(arabic|roman|all):([+-]?\d+)$", re.IGNORECASE)
+_RECAL_SEG_AT_RE = re.compile(r"^(arabic|roman)=@([+-]?\d+)$", re.IGNORECASE)
+
+
+def recalibrate_outline_pages(
+    outline_doc: dict[str, Any],
+    spec: str,
+    page_count: int,
+) -> dict[str, Any]:
+    """Recalculate physical pages in 1 turn by segment without mutating titles or levels (FR-015).
+
+    Supported comma-separated tokens:
+    - Bare delta (`+2`, `-3`): shifts Arabic `printed_page` entries when any `printed_page`
+      exists, or shifts all entries when none carry `printed_page`.
+    - Segment delta (`arabic:+2`, `roman:-1`, `all:+3`): shifts matching segment.
+    - Direct printed-page offset (`arabic=@4`, `roman=@0`): recomputes `page = parsed_printed + N`
+      directly from `BookmarkNode.printed_page`.
+    """
+    if not isinstance(outline_doc, dict) or not isinstance(outline_doc.get("entries"), list) or not outline_doc["entries"]:
+        raise ValueError("Tài liệu outline.json không hợp lệ để dịch lại độ lệch trang.")
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("Tham số --recalibrate-offset không được rỗng.")
+
+    for idx, entry in enumerate(outline_doc["entries"]):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Mục entries[{idx}] trong outline.json phải là đối tượng JSON hợp lệ.")
+        page_val = entry.get("page")
+        if isinstance(page_val, bool) or not isinstance(page_val, int) or page_val < 1:
+            raise ValueError(
+                f"Mục entries[{idx}].page trong outline.json phải là số nguyên >= 1 (không phải boolean)."
+            )
+        title_val = entry.get("title")
+        if not isinstance(title_val, str) or not title_val.strip():
+            raise ValueError(f"Mục entries[{idx}].title trong outline.json phải là chuỗi không rỗng.")
+        level_val = entry.get("level")
+        if isinstance(level_val, bool) or not isinstance(level_val, int) or not (1 <= level_val <= 10):
+            raise ValueError(
+                f"Mục entries[{idx}].level trong outline.json phải là số nguyên trong đoạn 1..10 (không phải boolean)."
+            )
+        pp_val = entry.get("printed_page")
+        if pp_val is not None and not isinstance(pp_val, str):
+            raise ValueError(f"Mục entries[{idx}].printed_page trong outline.json phải là chuỗi hoặc null.")
+
+    raw_tokens = [t.strip() for t in spec.split(",")]
+    if any(not t for t in raw_tokens):
+        raise ValueError(f"Tham số --recalibrate-offset chứa phần tử rỗng không hợp lệ: {spec!r}")
+
+    rules: list[tuple[str, str | None, int]] = []
+    for tok in raw_tokens:
+        m_bare = _RECAL_BARE_DELTA_RE.fullmatch(tok)
+        if m_bare:
+            rules.append(("bare_delta", None, int(m_bare.group(1))))
+            continue
+        m_seg = _RECAL_SEG_DELTA_RE.fullmatch(tok)
+        if m_seg:
+            rules.append(("seg_delta", m_seg.group(1).lower(), int(m_seg.group(2))))
+            continue
+        m_at = _RECAL_SEG_AT_RE.fullmatch(tok)
+        if m_at:
+            rules.append(("seg_at", m_at.group(1).lower(), int(m_at.group(2))))
+            continue
+        raise ValueError(
+            f"Cú pháp --recalibrate-offset không hợp lệ ({tok!r}). "
+            "Hỗ trợ: '±N', '(arabic|roman|all):±N', hoặc '(arabic|roman)=@N'."
+        )
+
+    updated = copy.deepcopy(outline_doc)
+    entries = updated["entries"]
+    has_any_printed = any(
+        isinstance(e, dict) and isinstance(e.get("printed_page"), str) and e["printed_page"].strip()
+        for e in entries
+    )
+
+    for rule_kind, seg, val in rules:
+        matched_count = 0
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            pp_raw = entry.get("printed_page")
+            pp = str(pp_raw).strip() if isinstance(pp_raw, str) else ""
+            is_arabic = pp.isdigit()
+            arabic_num = int(pp) if is_arabic else None
+            roman_num = parse_roman(pp) if (pp and not is_arabic) else None
+
+            if rule_kind == "bare_delta":
+                if (not has_any_printed) or is_arabic:
+                    entry["page"] = int(entry["page"]) + val
+                    matched_count += 1
+            elif rule_kind == "seg_delta":
+                if seg == "all":
+                    entry["page"] = int(entry["page"]) + val
+                    matched_count += 1
+                elif seg == "arabic" and is_arabic:
+                    entry["page"] = int(entry["page"]) + val
+                    matched_count += 1
+                elif seg == "roman" and roman_num is not None:
+                    entry["page"] = int(entry["page"]) + val
+                    matched_count += 1
+            elif rule_kind == "seg_at":
+                if seg == "arabic" and arabic_num is not None:
+                    entry["page"] = arabic_num + val
+                    matched_count += 1
+                elif seg == "roman" and roman_num is not None:
+                    entry["page"] = roman_num + val
+                    matched_count += 1
+
+        if rule_kind == "seg_at" and matched_count == 0:
+            raise ValueError(
+                f"Không tìm thấy mục nào có printed_page thuộc phân đoạn '{seg}' để tính lại độ lệch (@{val})."
+            )
+
+    for orig, entry in zip(outline_doc["entries"], entries):
+        if not isinstance(entry, dict):
+            continue
+        new_pg = int(entry["page"])
+        if not (1 <= new_pg <= page_count):
+            raise ValueError(
+                f"Mục '{entry.get('title', '')}' sau khi dịch độ lệch có trang vật lý {new_pg} "
+                f"nằm ngoài phạm vi hợp lệ 1..{page_count}."
+            )
+        # Invariant: recalibration NEVER alters title or level
+        entry["title"] = orig["title"]
+        entry["level"] = orig["level"]
+
+    return updated
+
+
+def _capture_document_integrity_snapshot(doc: pymupdf.Document) -> dict[str, Any]:
+    """Capture 100% all-pages decoded content-stream and structural facet snapshot (FR-005)."""
+    page_labels = get_page_labels_safe(doc)
+
+    embfiles: dict[str, str] = {}
+    try:
+        for name in sorted(doc.embfile_names()):
+            data = doc.embfile_get(name)
+            embfiles[str(name)] = hashlib.sha256(data or b"").hexdigest()
+    except Exception:
+        embfiles = {}
+
+    has_enc_xref = False
+    try:
+        has_enc_xref = doc.xref_get_key(-1, "Encrypt")[0] != "null"
+    except Exception:
+        has_enc_xref = False
+    meta_enc = bool((doc.metadata or {}).get("encryption"))
+    # NEVER access doc.needs_pass on an already-authenticated document: in PyMuPDF 2.3
+    # pdf_needs_password() clobbers the active AES-256 crypt state before PDF_ENCRYPT_KEEP save.
+    encrypted = bool(doc.is_encrypted or has_enc_xref or meta_enc)
+
+    pages: list[dict[str, Any]] = []
+    for idx in range(doc.page_count):
+        page = doc[idx]
+        dec_bytes = page.read_contents() or b""
+        stream_dec_sha256 = hashlib.sha256(dec_bytes).hexdigest()
+
+        raw_hashes: list[str] = []
+        for cxref in page.get_contents() or []:
+            try:
+                raw_bytes = doc.xref_stream_raw(cxref) or b""
+            except Exception:
+                raw_bytes = b""
+            raw_hashes.append(hashlib.sha256(raw_bytes).hexdigest())
+
+        geom = (
+            tuple(round(float(v), 2) for v in page.rect),
+            tuple(round(float(v), 2) for v in page.mediabox),
+            tuple(round(float(v), 2) for v in page.cropbox),
+            int(page.rotation),
+        )
+
+        links_sig: list[tuple[Any, ...]] = []
+        try:
+            for lk in page.get_links() or []:
+                rect_obj = lk.get("from")
+                rect_t = tuple(round(float(v), 2) for v in rect_obj) if rect_obj is not None else ()
+                pg_val = int(lk["page"]) if isinstance(lk.get("page"), int) else -1
+                links_sig.append(
+                    (
+                        int(lk.get("kind", 0)),
+                        pg_val,
+                        str(lk.get("uri") or ""),
+                        rect_t,
+                    )
+                )
+        except Exception:
+            pass
+        links_sig.sort()
+
+        widgets_sig: list[tuple[str, int]] = []
+        try:
+            for w in page.widgets() or []:
+                widgets_sig.append(
+                    (
+                        str(getattr(w, "field_name", "") or ""),
+                        int(getattr(w, "field_type", 0) or 0),
+                    )
+                )
+        except Exception:
+            pass
+        widgets_sig.sort()
+
+        pages.append(
+            {
+                "stream_dec_sha256": stream_dec_sha256,
+                "stream_raw_sha256s": tuple(raw_hashes),
+                "geom": geom,
+                "links": links_sig,
+                "widgets": widgets_sig,
+            }
+        )
+
+    return {
+        "page_count": doc.page_count,
+        "page_labels": page_labels,
+        "embfiles": embfiles,
+        "encrypted": encrypted,
+        "pages": pages,
+    }
+
+
+def _compare_integrity_snapshots(
+    pre: dict[str, Any],
+    post: dict[str, Any],
+    *,
+    expect_encrypted: bool,
+) -> tuple[bool, str, list[str]]:
+    """Compare pre-save vs post-save 100% all-pages snapshots.
+
+    Returns (content_integrity_valid, integrity_status, diff_messages).
+    """
+    diffs: list[str] = []
+    if pre["page_count"] != post["page_count"]:
+        diffs.append(f"Số trang thay đổi ({pre['page_count']} -> {post['page_count']}).")
+    if pre["page_labels"] != post["page_labels"]:
+        diffs.append("Nhãn đánh số trang (/PageLabels) thay đổi sau khi ghi.")
+    if pre["embfiles"] != post["embfiles"]:
+        diffs.append("Tệp đính kèm nhúng (embfiles) thay đổi sau khi ghi.")
+    if bool(post["encrypted"]) != bool(expect_encrypted):
+        diffs.append(
+            f"Trạng thái mã hóa không khớp kỳ vọng (kỳ vọng encrypted={expect_encrypted}, thực tế {post['encrypted']})."
+        )
+
+    all_raw_identical = True
+    n_pages = min(len(pre["pages"]), len(post["pages"]))
+    for idx in range(n_pages):
+        p_pre = pre["pages"][idx]
+        p_post = post["pages"][idx]
+        pnum = idx + 1
+        if p_pre["stream_dec_sha256"] != p_post["stream_dec_sha256"]:
+            diffs.append(f"Luồng nội dung giải nén (stream_dec) trang {pnum} bị sai khác.")
+        if p_pre["geom"] != p_post["geom"]:
+            diffs.append(f"Khung hình học/góc xoay trang {pnum} bị sai khác.")
+        if p_pre["links"] != p_post["links"]:
+            diffs.append(f"Liên kết nội bộ/ngoài trên trang {pnum} bị sai khác.")
+        if p_pre["widgets"] != p_post["widgets"]:
+            diffs.append(f"Trường biểu mẫu (widgets) trên trang {pnum} bị sai khác.")
+        if p_pre["stream_raw_sha256s"] != p_post["stream_raw_sha256s"]:
+            all_raw_identical = False
+
+    if diffs:
+        return False, "CONTENT_DIFF", diffs
+    return True, ("IDENTICAL" if all_raw_identical else "RECOMPRESSED"), []
+
+
 def resolve_output_path(
     source_pdf: Path,
     *,
     out_arg: str | None,
     in_place: bool,
     if_exists: str,
+    protected_paths: Sequence[Path] = (),
 ) -> tuple[Path | None, str | None]:
-    """Compute target output PDF path honoring --out, --in-place, and --if-exists."""
+    """Compute target output PDF path honoring --out, --in-place, --if-exists, and protected_paths."""
     if in_place:
         return source_pdf, None
 
@@ -74,6 +371,14 @@ def resolve_output_path(
             )
     else:
         candidate = source_pdf.with_name(f"{source_pdf.stem}_bookmarked.pdf")
+
+    for prot in protected_paths:
+        if _paths_same_file(candidate, Path(prot)):
+            return (
+                None,
+                f"Đường dẫn đầu ra '{candidate}' trùng với tệp được bảo vệ '{Path(prot).name}' (outline/sao lưu). "
+                "Vui lòng chọn đường dẫn đầu ra khác.",
+            )
 
     if not candidate.exists():
         return candidate, None
@@ -89,7 +394,7 @@ def resolve_output_path(
     idx = 2
     while True:
         alt = candidate.with_name(f"{base_stem}_{idx}{suffix_ext}")
-        if not alt.exists():
+        if not alt.exists() and not any(_paths_same_file(alt, Path(p)) for p in protected_paths):
             return alt, None
         idx += 1
 
@@ -136,8 +441,13 @@ def verify_written_pdf(
     warnings: list[str],
     password: str | None = None,
     expect_encrypted: bool = False,
+    pre_snapshot: dict[str, Any] | None = None,
+    collapse_level_applied: int | None = None,
+    hierarchy_warnings: Sequence[str] = (),
 ) -> tuple[dict[str, Any], bool]:
-    """Perform mandatory immediate round-trip verification via pymupdf.open()."""
+    """Perform mandatory immediate round-trip verification via pymupdf.open(), including
+    100% all-pages decoded content-stream and structural facet preservation (FR-005).
+    """
     source_untouched = (not in_place) and (_sha256_file(source_pdf) == source_sha256_before)
 
     def _unreadable_error(message: str) -> tuple[dict[str, Any], bool]:
@@ -159,6 +469,17 @@ def verify_written_pdf(
             },
             False,
         )
+
+    # Fallback lazy pre-snapshot when verify_written_pdf is called standalone in unit tests
+    baseline_snapshot = pre_snapshot
+    if baseline_snapshot is None and source_pdf.is_file() and not in_place:
+        try:
+            with pymupdf.open(str(source_pdf)) as sdoc:
+                if sdoc.needs_pass and password is not None:
+                    sdoc.authenticate(password)
+                baseline_snapshot = _capture_document_integrity_snapshot(sdoc)
+        except Exception:
+            baseline_snapshot = None
 
     try:
         out_doc = pymupdf.open(str(output_pdf))
@@ -187,6 +508,7 @@ def verify_written_pdf(
             )
         readback_full = out_doc.get_toc(simple=False) or []
         page_mode_applied = get_page_mode(out_doc)
+        post_snapshot = _capture_document_integrity_snapshot(out_doc)
     except Exception as exc:
         return _unreadable_error(f"Lỗi đọc cấu trúc tệp đầu ra trong bước kiểm chứng: {exc}")
     finally:
@@ -220,6 +542,17 @@ def verify_written_pdf(
                 exact_match = False
 
     encryption_preserved = (not expect_encrypted) or out_is_encrypted
+    if baseline_snapshot is not None:
+        content_integrity_valid, integrity_status, integrity_diffs = _compare_integrity_snapshots(
+            baseline_snapshot,
+            post_snapshot,
+            expect_encrypted=expect_encrypted,
+        )
+    else:
+        content_integrity_valid = False
+        integrity_status = "CONTENT_DIFF"
+        integrity_diffs = ["Thiếu ảnh chụp đối chiếu toàn vẹn nội dung trước khi ghi."]
+
     passed = (
         page_count_after == page_count_before
         and exact_match
@@ -227,10 +560,16 @@ def verify_written_pdf(
         and bounds_valid
         and zoom_inherit_valid
         and encryption_preserved
+        and content_integrity_valid
+        and integrity_status in ("IDENTICAL", "RECOMPRESSED")
         and (source_untouched or in_place)
     )
 
+    h_warns = list(hierarchy_warnings)
     out_warnings = list(warnings)
+    for hw in h_warns:
+        if hw not in out_warnings:
+            out_warnings.append(hw)
     if not passed:
         if page_count_after != page_count_before:
             out_warnings.append(f"Số trang thay đổi sau ghi ({page_count_before} -> {page_count_after}).")
@@ -244,6 +583,8 @@ def verify_written_pdf(
             out_warnings.append("Phát hiện đích trang không có zoom == 0.")
         if not encryption_preserved:
             out_warnings.append("Phát hiện tệp đầu ra bị mất lớp mã hóa dù đang ở chế độ bảo toàn mã hóa.")
+        for diff_msg in integrity_diffs[:10]:
+            out_warnings.append(diff_msg)
 
     receipt = {
         "status": "PASS" if passed else "FAIL",
@@ -261,6 +602,10 @@ def verify_written_pdf(
         "nfc_clean": nfc_clean,
         "bounds_valid": bounds_valid,
         "zoom_inherit_valid": zoom_inherit_valid,
+        "content_integrity_valid": content_integrity_valid,
+        "integrity_status": integrity_status,
+        "collapse_level_applied": collapse_level_applied,
+        "hierarchy_warnings": h_warns,
         "warnings": out_warnings,
     }
     return receipt, passed
@@ -283,6 +628,8 @@ def apply_outline_to_pdf(
     allow_signed: bool = False,
     allow_unlock_copy: bool = False,
     password: str | None = None,
+    collapse_level: str | int = "auto",
+    protected_paths: Sequence[Path] = (),
 ) -> tuple[int, dict[str, Any]]:
     """Sanitize outline, enforce all safety gates, write atomically, and round-trip verify.
 
@@ -306,6 +653,8 @@ def apply_outline_to_pdf(
             allow_signed=allow_signed,
             allow_unlock_copy=allow_unlock_copy,
             password=password,
+            collapse_level=collapse_level,
+            protected_paths=protected_paths,
         )
     finally:
         if not getattr(doc, "is_closed", False):
@@ -329,6 +678,8 @@ def _apply_outline_to_pdf_impl(
     allow_signed: bool = False,
     allow_unlock_copy: bool = False,
     password: str | None = None,
+    collapse_level: str | int = "auto",
+    protected_paths: Sequence[Path] = (),
 ) -> tuple[int, dict[str, Any]]:
     warnings: list[str] = []
 
@@ -426,12 +777,14 @@ def _apply_outline_to_pdf_impl(
                 save_encryption = pymupdf.PDF_ENCRYPT_KEEP
                 preserve_encryption = True
 
-    # 4. Resolve output path safely (rejects --out == --pdf when not --in-place — T038)
+    # 4. Resolve output path safely (rejects --out == --pdf when not --in-place and protected paths — FR-015)
+    all_protected = list(protected_paths) + [source_pdf.with_name(f"{source_pdf.stem}.bak.pdf")]
     out_path, path_err = resolve_output_path(
         source_pdf,
         out_arg=out_arg,
         in_place=in_place,
         if_exists=if_exists,
+        protected_paths=all_protected,
     )
     if path_err or out_path is None:
         return 2, {
@@ -480,7 +833,22 @@ def _apply_outline_to_pdf_impl(
         )
 
     toc_list = [[e["level"], e["title"], e["page"]] for e in cleaned_entries]
-    doc.set_toc(toc_list)
+    try:
+        effective_collapse = resolve_collapse_level(collapse_level, toc_list)
+    except ValueError as exc:
+        return 2, {
+            "status": "ERROR",
+            "error_code": "INVALID_INPUT",
+            "exit_code": 2,
+            "message": str(exc),
+            "details": {"collapse_level": collapse_level},
+        }
+
+    # Capture 100% all-pages pre-save integrity snapshot BEFORE mutating doc (FR-005)
+    pre_snapshot = _capture_document_integrity_snapshot(doc)
+
+    # Always pass collapse explicitly (PyMuPDF defaults collapse=1 when omitted!)
+    doc.set_toc(toc_list, collapse=effective_collapse)
 
     # 6. Safe /PageMode /UseOutlines setter (preserves FullScreen, UseAttachments, etc.)
     current_mode = get_page_mode(doc)
@@ -580,7 +948,7 @@ def _apply_outline_to_pdf_impl(
             "details": {"output_pdf": str(out_path), "os_error": str(exc)},
         }
 
-    # 8. Mandatory round-trip verification
+    # 8. Mandatory 100% all-pages round-trip verification
     receipt, passed = verify_written_pdf(
         out_path,
         source_pdf=source_pdf,
@@ -593,6 +961,9 @@ def _apply_outline_to_pdf_impl(
         warnings=warnings,
         password=password,
         expect_encrypted=preserve_encryption,
+        pre_snapshot=pre_snapshot,
+        collapse_level_applied=effective_collapse,
+        hierarchy_warnings=san_stats.get("hierarchy_warnings", []),
     )
     if not passed:
         return 6, receipt

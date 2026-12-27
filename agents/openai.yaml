@@ -1,0 +1,6 @@
+interface:
+  display_name: "V-PDF Bookmark"
+  short_description: "Detect document structure and add verified, non-destructive hierarchical bookmarks to Vietnamese and English PDFs."
+  default_prompt: "Use $v-pdf-bookmark to inspect this PDF's structure and create verified, non-destructive hierarchical bookmarks without altering the original file."
+policy:
+  allow_implicit_invocation: true

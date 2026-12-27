@@ -174,7 +174,7 @@ class TestTier1LinkGoto:
 
 
 class TestMalformedPagesRanges:
-    @pytest.mark.parametrize("bad_pages", ["", "   ", "abc", "1-foo", "10-5", "0-3", "-2", "999-1000"])
+    @pytest.mark.parametrize("bad_pages", ["", "   ", "abc", "1-foo", "10-5", "0-3", "-", "--1", "-0", "0-", "1-2-3", "999-1000"])
     def test_probe_malformed_and_empty_pages_return_exit_2_json(
         self, pdf_front_toc_roman: Path, tmp_path: Path, bad_pages: str
     ) -> None:
@@ -578,3 +578,562 @@ class TestVisualTocCheckRoutingV101:
             assert manifest["next_action"] == "follow_recommended_tier"
             assert stdout_summary["visual_toc_check_required"] is False
             assert stdout_summary["next_action"] == "follow_recommended_tier"
+
+
+class TestV110DeepTocAuditCropPageSizesAndOpenPages:
+    """T008 (US1 / FR-003, FR-006, FR-014)."""
+
+    def test_deep_existing_toc_audit_flags_broken_and_passes_valid_vpdf_outline(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        from _pdf_probe import audit_existing_toc
+
+        # 1. Valid outline written via v-pdf-bookmark apply MUST yield quality_flags == [] and status == "healthy"
+        outline_p = tmp_path / "valid_outline.json"
+        outline_p.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [
+                        {"level": 1, "title": "Lời nói đầu", "page": 2},
+                        {"level": 1, "title": "Chương 1: Tổng quan về Kiến trúc", "page": 5},
+                        {"level": 2, "title": "1.1 Khái niệm cơ bản", "page": 6},
+                        {"level": 1, "title": "Chương 2: Thiết kế Hệ thống", "page": 10},
+                        {"level": 1, "title": "Chương 3: Triển khai và Kiểm thử", "page": 15},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        valid_out_pdf = tmp_path / "valid_bookmarked.pdf"
+        p_app = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_p),
+            "--out",
+            str(valid_out_pdf),
+        )
+        assert p_app.returncode == 0, p_app.stderr + p_app.stdout
+
+        probe_valid = tmp_path / "probe_valid_toc.json"
+        p_pr = _run_cli("probe", "--pdf", str(valid_out_pdf), "--out", str(probe_valid))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        stdout_valid = json.loads(p_pr.stdout)
+        manifest_valid = json.loads(probe_valid.read_text(encoding="utf-8"))
+        assert manifest_valid["existing_toc"]["status"] == "healthy"
+        assert manifest_valid["existing_toc"]["quality_flags"] == []
+        assert stdout_valid["existing_toc"]["quality_flags"] == []
+
+        # 2. Broken outline with dead_dest, nul/control char, literal escape, scanner bullet, and abnormal_fixed_y (y=750)
+        broken_pdf = tmp_path / "broken_quality_flags.pdf"
+        bdoc = pymupdf.open()
+        for i in range(6):
+            bdoc.new_page(width=595, height=842)
+        bdoc.set_toc(
+            [
+                [1, "Chương 1\x00: Lỗi NUL ∙∙", 1, {"kind": pymupdf.LINK_GOTO, "page": 0, "to": pymupdf.Point(0, 750.0), "zoom": 0.0}],
+                [1, r"Chương 2\u001b: Lỗi mã thoát ∙", 2, {"kind": pymupdf.LINK_GOTO, "page": 1, "to": pymupdf.Point(0, 750.0), "zoom": 0.0}],
+                [1, "Chương 3: Tọa độ cố định sai ∙", 3, {"kind": pymupdf.LINK_GOTO, "page": 2, "to": pymupdf.Point(0, 750.0), "zoom": 0.0}],
+                [1, "Chương 4: Đích chết", -1, {"kind": pymupdf.LINK_NONE}],
+            ]
+        )
+        bdoc.save(str(broken_pdf))
+        bdoc.close()
+
+        with pymupdf.open(str(broken_pdf)) as d:
+            audit = audit_existing_toc(d)
+        assert audit["status"] == "broken"
+        flags = set(audit["quality_flags"])
+        assert "dead_dest" in flags
+        assert "nul_or_control_title" in flags
+        assert "literal_escape_title" in flags
+        assert "scanner_bullet_title" in flags
+        assert "abnormal_fixed_y" in flags
+
+        # Verify probe CLI stdout summary exposes quality_flags
+        probe_broken = tmp_path / "probe_broken_toc.json"
+        p_br = _run_cli("probe", "--pdf", str(broken_pdf), "--out", str(probe_broken))
+        assert p_br.returncode == 0, p_br.stderr + p_br.stdout
+        br_stdout = json.loads(p_br.stdout)
+        assert br_stdout["existing_toc"]["status"] == "broken"
+        assert "dead_dest" in br_stdout["existing_toc"]["quality_flags"]
+        assert "abnormal_fixed_y" in br_stdout["existing_toc"]["quality_flags"]
+
+    def test_render_pages_opaque_rgb_and_normalized_crop(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        out_full = tmp_path / "render_full"
+        out_crop = tmp_path / "render_crop"
+        out_grid = tmp_path / "render_grid"
+
+        # Full single page MUST be opaque RGB (alpha == 0)
+        p_full = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--pages",
+            "3",
+            "--out-dir",
+            str(out_full),
+            "--mode",
+            "single",
+            "--dpi",
+            "150",
+        )
+        assert p_full.returncode == 0, p_full.stderr + p_full.stdout
+        full_data = json.loads(p_full.stdout)
+        assert full_data["crop"] is None
+        full_pix = pymupdf.Pixmap(full_data["files"][0]["path"])
+        assert full_pix.alpha == 0
+
+        # Cropped half-width, half-height region MUST be opaque RGB and ~half dimensions
+        p_crop = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--pages",
+            "3",
+            "--out-dir",
+            str(out_crop),
+            "--mode",
+            "single",
+            "--dpi",
+            "150",
+            "--crop",
+            "0.0,0.0,0.5,0.5",
+        )
+        assert p_crop.returncode == 0, p_crop.stderr + p_crop.stdout
+        crop_data = json.loads(p_crop.stdout)
+        assert crop_data["crop"] == [0.0, 0.0, 0.5, 0.5]
+        crop_pix = pymupdf.Pixmap(crop_data["files"][0]["path"])
+        assert crop_pix.alpha == 0
+        assert abs(crop_pix.width - full_pix.width / 2) <= 3
+        assert abs(crop_pix.height - full_pix.height / 2) <= 3
+
+        # Grid mode MUST also emit opaque RGB (alpha == 0)
+        p_grid = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--pages",
+            "-2",
+            "--out-dir",
+            str(out_grid),
+            "--mode",
+            "grid",
+        )
+        assert p_grid.returncode == 0, p_grid.stderr + p_grid.stdout
+        grid_data = json.loads(p_grid.stdout)
+        assert grid_data["files"][0]["pages"] == [1, 2]
+        grid_pix = pymupdf.Pixmap(grid_data["files"][0]["path"])
+        assert grid_pix.alpha == 0
+
+        # Invalid --crop specs MUST return Exit Code 2 JSON
+        for bad_crop in ("0,0,0,0.5", "-0.1,0,0.5,0.5", "0.6,0,0.5,0.5", "0,0,1.2,0.5", "0,0,0.5", "a,b,c,d"):
+            p_bad = _run_cli(
+                "render-pages",
+                "--pdf",
+                str(pdf_front_toc_roman),
+                "--pages",
+                "1",
+                "--out-dir",
+                str(tmp_path / "bad_crop"),
+                "--crop",
+                bad_crop,
+            )
+            assert p_bad.returncode == 2, f"Expected exit 2 for --crop={bad_crop!r}: {p_bad.stdout}"
+            assert json.loads(p_bad.stdout)["error_code"] == "INVALID_INPUT"
+
+    def test_page_sizes_manifest_grouping_and_open_ended_pages(self, tmp_path: Path) -> None:
+        from _pdf_probe import parse_page_spec
+        from conftest import _insert_vn_text
+
+        # Open-ended page specs
+        assert parse_page_spec("18-", 20) == [18, 19, 20]
+        assert parse_page_spec("-3", 20) == [1, 2, 3]
+        assert parse_page_spec("-2,19-", 20) == [1, 2, 19, 20]
+        for bad in ("-", "--1", "-0", "0-", "1-2-3", "", "25-"):
+            with pytest.raises(ValueError):
+                parse_page_spec(bad, 20)
+
+        # Mixed page-size PDF: 1 cover (600x900), 4 A4 portrait (595x842), 2 A4 landscape (842x595)
+        mixed_pdf = tmp_path / "mixed_page_sizes.pdf"
+        doc = pymupdf.open()
+        dims = [
+            (600, 900),
+            (595, 842),
+            (595, 842),
+            (842, 595),
+            (595, 842),
+            (842, 595),
+            (595, 842),
+        ]
+        for idx, (w, h) in enumerate(dims, start=1):
+            pg = doc.new_page(width=w, height=h)
+            _insert_vn_text(pg, (72, 200), f"Nội dung trang {idx} khổ giấy {w}x{h}.", fontsize=11)
+        doc.save(str(mixed_pdf))
+        doc.close()
+
+        out_json = tmp_path / "probe_mixed_sizes.json"
+        proc = _run_cli("probe", "--pdf", str(mixed_pdf), "--out", str(out_json))
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        manifest = json.loads(out_json.read_text(encoding="utf-8"))
+        psizes = manifest["page_sizes"]
+        assert sum(g["pages"] for g in psizes) == 7
+        assert psizes == [
+            {"width_pt": 595.0, "height_pt": 842.0, "pages": 4, "first_page": 2},
+            {"width_pt": 842.0, "height_pt": 595.0, "pages": 2, "first_page": 4},
+            {"width_pt": 600.0, "height_pt": 900.0, "pages": 1, "first_page": 1},
+        ]
+
+        # Open-ended --pages "5-" works on CLI render-pages
+        open_dir = tmp_path / "render_open"
+        p_open = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(mixed_pdf),
+            "--pages",
+            "6-",
+            "--out-dir",
+            str(open_dir),
+            "--mode",
+            "single",
+            "--dpi",
+            "96",
+        )
+        assert p_open.returncode == 0, p_open.stderr + p_open.stdout
+        open_data = json.loads(p_open.stdout)
+        assert [f["pages"][0] for f in open_data["files"]] == [6, 7]
+
+
+class TestV110MixedTocTier3LayoutAndRunningHeaderResets:
+    """T018 (US3 / FR-010, FR-011, FR-012, FR-017)."""
+
+    def test_mixed_toc_and_auxiliary_page_split_decimal_currency_and_seed_expansion(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        # 40-page book where front window is pages 1..6 (ceil(0.15*40)=6).
+        # Page 5: MỤC LỤC start with decimal/percentage/currency in titles + right-aligned folio rail
+        # Page 6: Shared page containing final MỤC LỤC entries ABOVE "DANH MỤC HÌNH"
+        # Page 7 (just outside front window 1..6!): Contiguous continuation page (wait: put ToC on 5-6 and expand to 7!)
+        # Actually put shared MỤC LỤC + DANH MỤC HÌNH on page 7 and continuation on page 6 so seed expansion catches page 7 too!
+        pdf_path = tmp_path / "mixed_toc_and_seed_expansion.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 41):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 160), f"Nội dung thân bài trang {p} mô tả chi tiết mô hình kinh tế.", fontsize=11)
+
+        # Page 5: Main MỤC LỤC with decimals/percentages/currency inside titles + right folio rail at x=505
+        p5 = doc[4]
+        _insert_vn_text(p5, (220, 70), "MỤC LỤC", fontsize=16, bold=True)
+        rows_p5 = [
+            ("Chương 1: Tăng trưởng 12,5% và hệ số 3.14", "10"),
+            ("Chương 2: Ngân sách $50 và định mức 50.000đ", "15"),
+            ("Chương 3: Chính sách tài khóa", "20"),
+        ]
+        y = 120
+        for title, pg_tok in rows_p5:
+            _insert_vn_text(p5, (72, y), title, fontsize=11)
+            _insert_vn_text(p5, (505, y), pg_tok, fontsize=11)
+            y += 28
+
+        # Page 6: Continuation with tight gap + right folio rail aligned at x=505
+        p6 = doc[5]
+        rows_p6 = [
+            ("Chương 4: Phân tích biến động lãi suất tỷ lệ 12,5% toàn vùng", "25"),
+            ("Chương 5: Đầu tư công và hiệu quả kinh tế", "30"),
+        ]
+        y = 120
+        for title, pg_tok in rows_p6:
+            _insert_vn_text(p6, (72, y), title, fontsize=11)
+            _insert_vn_text(p6, (505, y), pg_tok, fontsize=11)
+            y += 28
+
+        # Page 7 (contiguous beyond initial 1..6 front window): shared page with final MỤC LỤC lines ABOVE DANH MỤC HÌNH
+        p7 = doc[6]
+        _insert_vn_text(p7, (72, 120), "Chương 6: Tổng kết khuyến nghị", fontsize=11)
+        _insert_vn_text(p7, (505, 120), "35", fontsize=11)
+        _insert_vn_text(p7, (72, 148), "Phụ lục A: Dữ liệu gốc", fontsize=11)
+        _insert_vn_text(p7, (505, 148), "38", fontsize=11)
+        # Auxiliary section below boundary on the SAME page!
+        _insert_vn_text(p7, (200, 260), "DANH MỤC HÌNH", fontsize=14, bold=True)
+        _insert_vn_text(p7, (72, 300), "Hình 1.1: Biểu đồ tăng trưởng ................... 11", fontsize=11)
+        _insert_vn_text(p7, (72, 326), "Hình 2.1: Cơ cấu ngân sách ...................... 16", fontsize=11)
+
+        doc.save(str(pdf_path))
+        doc.close()
+
+        out_json = tmp_path / "probe_mixed_toc.json"
+        proc = _run_cli("probe", "--pdf", str(pdf_path), "--out", str(out_json))
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        manifest = json.loads(out_json.read_text(encoding="utf-8"))
+        t2 = manifest["printed_toc_tier2"]
+
+        assert 5 in t2["candidate_pages"]
+        assert 6 in t2["candidate_pages"]
+        # Seed cluster expansion + mainBeforeAuxiliary split MUST retain page 7's main ToC lines above DANH MỤC HÌNH
+        assert 7 in t2["candidate_pages"]
+        lines = [(ln["text"], ln["trailing_page"]) for ln in t2["lines"]]
+        assert any("12,5%" in t and "3.14" in t and p == "10" for t, p in lines)
+        assert any("$50" in t and "50.000đ" in t and p == "15" for t, p in lines)
+        assert any("Chương 6: Tổng kết khuyến nghị" in t and p == "35" for t, p in lines)
+        assert any("Phụ lục A: Dữ liệu gốc" in t and p == "38" for t, p in lines)
+        # Auxiliary lines below DANH MỤC HÌNH MUST be excluded!
+        assert not any("Hình 1.1" in t or "Hình 2.1" in t for t, _ in lines)
+
+        # Unit check: bare decimal/percentage/currency strings without trailing page are never mis-split
+        from _pdf_probe import _parse_column_toc_lines
+
+        def _mk(text: str, y0: float, x0: float = 72.0, x1: float = 400.0) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y0 + 12.0,
+                "text": text, "font_size": 11.0, "is_bold": False, "dir": (1.0, 0.0),
+            }
+
+        guarded = _parse_column_toc_lines(
+            [
+                _mk("Tăng trưởng đạt 12,5%", 100.0),
+                _mk("Hệ số quy đổi 3.14", 150.0),
+                _mk("Chi phí ước tính $", 200.0, x0=72.0, x1=180.0),
+                _mk("50", 200.0, x0=205.0, x1=225.0),
+                _mk("Giá trị đơn vị 50.000", 250.0, x0=72.0, x1=200.0),
+                _mk("đ", 250.0, x0=220.0, x1=230.0),
+            ],
+            page_num=1,
+            page_height=842.0,
+        )
+        assert all(ln["trailing_page"] is None for ln in guarded), f"Mis-split decimal/currency: {guarded}"
+
+    def test_tier3_shadow_dedup_superscript_rule_skip_table_peers_and_2line_join(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "tier3_complex_layout.pdf"
+        doc = pymupdf.open()
+
+        # Page 1: 4pt bold-shadow duplicate heading (with stacked Vietnamese diacritics!),
+        # inline superscript, oversized >36pt decorative rule glyph, 3-column table row, and 2-line wrapped heading
+        p1 = doc.new_page(width=595, height=842)
+        # Faux-bold shadow duplicate of "Chương 1: Tiếng Việt ệữỹợ" offset by +1.5pt horizontally
+        _insert_vn_text(p1, (72.0, 120.0), "Chương 1: Tiếng Việt ệữỹợ", fontsize=16, bold=False)
+        _insert_vn_text(p1, (73.5, 120.0), "Chương 1: Tiếng Việt ệữỹợ", fontsize=16, bold=False)
+
+        # Oversized decorative vertical rule glyph (>36pt tall)
+        p1.insert_text((40.0, 200.0), "|", fontname="helv", fontsize=48)
+
+        # Body prose at 11pt (sets modal_body_size = 11.0)
+        for row in range(6):
+            _insert_vn_text(
+                p1,
+                (72, 200 + row * 22),
+                f"Đoạn nội dung văn bản thân bài dòng {row + 1} trình bày chi tiết các tham số thực nghiệm.",
+                fontsize=11,
+            )
+
+        # 3-column table header row at 12pt bold on the same baseline (peer_count == 2 -> MUST be filtered!)
+        _insert_vn_text(p1, (72, 380), "Chỉ tiêu", fontsize=12, bold=True)
+        _insert_vn_text(p1, (240, 380), "Giá trị đo", fontsize=12, bold=True)
+        _insert_vn_text(p1, (410, 380), "Ghi chú", fontsize=12, bold=True)
+
+        # Page 2: 2-line wrapped heading + raised superscript (sup.y0 < host.y0) + lowered subscript
+        p2 = doc.new_page(width=595, height=842)
+        _insert_vn_text(p2, (72, 120), "Chương 2: Phương pháp Phân tích Dữ liệu", fontsize=16, bold=True)
+        _insert_vn_text(p2, (72, 140), "trong Hệ thống Thông tin Hiện đại", fontsize=16, bold=True)
+
+        # Measure exact rendered host bboxes so sub/superscript placement is deterministic across OS fonts
+        _insert_vn_text(p2, (72, 220), "2.1 Mô hình hóa H", fontsize=14, bold=True)
+        _insert_vn_text(p2, (72, 260), "2.2 Công thức CO", fontsize=14, bold=True)
+        h1_bbox = None
+        h2_bbox = None
+        for blk in p2.get_text("dict").get("blocks", []):
+            for ln in blk.get("lines", []):
+                ltxt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+                if "2.1" in ltxt and ltxt.endswith("H"):
+                    h1_bbox = ln["bbox"]
+                elif "2.2" in ltxt and ltxt.endswith("CO"):
+                    h2_bbox = ln["bbox"]
+        assert h1_bbox is not None and h2_bbox is not None
+
+        for row in range(5):
+            _insert_vn_text(
+                p2,
+                (72, 315 + row * 22),
+                f"Đoạn văn bản thân bài trang 2 dòng {row + 1} giải thích chi tiết thuật toán.",
+                fontsize=11,
+            )
+
+        # Insert raised superscript and lowered subscript in separate text objects (like LaTeX/Word font switches)
+        # so MuPDF emits them as distinct lines exercising _extract_decoded_fragments cross-fragment merging.
+        _insert_vn_text(p2, (h1_bbox[2] + 0.5, 220.0 - 7.5), "2", fontsize=9, bold=False)
+        _insert_vn_text(p2, (h2_bbox[2] + 0.5, 260.0 + 5.0), "2", fontsize=9, bold=False)
+
+        # Verify raw PyMuPDF geometry genuinely places raised sup above host.y0 and lowered sub below host.y1
+        raw_lines_p2 = [
+            (
+                "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip(),
+                ln["bbox"],
+            )
+            for blk in p2.get_text("dict").get("blocks", [])
+            if blk.get("type") == 0
+            for ln in blk.get("lines", [])
+        ]
+        sup_lines = [bb for txt, bb in raw_lines_p2 if txt == "2" and bb[1] < h1_bbox[1]]
+        sub_lines = [bb for txt, bb in raw_lines_p2 if txt == "2" and bb[3] > h2_bbox[3]]
+        assert sup_lines, f"Expected raised superscript with y0 < {h1_bbox[1]}, got: {raw_lines_p2}"
+        assert sub_lines, f"Expected lowered subscript with y1 > {h2_bbox[3]}, got: {raw_lines_p2}"
+
+        doc.save(str(pdf_path))
+        doc.close()
+
+        out_json = tmp_path / "probe_t3_complex.json"
+        proc = _run_cli("probe", "--pdf", str(pdf_path), "--out", str(out_json))
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        manifest = json.loads(out_json.read_text(encoding="utf-8"))
+        cands = [c["text"] for c in manifest["body_headings_tier3"]["candidates"]]
+
+        # Shadow duplicate collapsed into ONE clean Vietnamese heading preserving stacked diacritics
+        ch1_hits = [t for t in cands if "Chương 1: Tiếng Việt ệữỹợ" in t]
+        assert ch1_hits == ["Chương 1: Tiếng Việt ệữỹợ"]
+
+        # Oversized decorative rule skipped
+        assert "|" not in cands
+
+        # 3-column table header cells excluded by peer_count >= 2
+        assert not any(t in ("Chỉ tiêu", "Giá trị đo", "Ghi chú") for t in cands)
+
+        # 2-line wrapped chapter heading joined into ONE candidate
+        assert any(
+            "Chương 2: Phương pháp Phân tích Dữ liệu trong Hệ thống Thông tin Hiện đại" == t
+            for t in cands
+        ), f"Expected joined 2-line heading, got: {cands}"
+        assert not any(t == "trong Hệ thống Thông tin Hiện đại" for t in cands)
+
+        # Both raised superscript and lowered subscript MUST merge into their host headings
+        assert "2.1 Mô hình hóa H2" in cands, f"Expected merged superscript heading in: {cands}"
+        assert "2.2 Công thức CO2" in cands, f"Expected merged subscript heading in: {cands}"
+        assert "2" not in cands
+
+    def test_running_header_inline_page_number_resets_guard_decimals_and_years(
+        self, tmp_path: Path
+    ) -> None:
+        from _pdf_probe import extract_inline_margin_page_number
+        from conftest import _insert_vn_text
+
+        # Unit checks on extract_inline_margin_page_number
+        assert extract_inline_margin_page_number("12 | Chương 1: Mở đầu") == 12
+        assert extract_inline_margin_page_number("Báo cáo kỹ thuật — 7") == 7
+        assert extract_inline_margin_page_number("Tài liệu nội bộ | Trang 15") == 15
+        assert extract_inline_margin_page_number("Phiên bản 2.0 | Tài liệu") is None
+        assert extract_inline_margin_page_number("Báo cáo tổng kết — 2025") is None
+        assert extract_inline_margin_page_number("2026 | Kế hoạch năm mới") is None
+
+        # Synthetic 16-page concatenated PDF where printed page numbers appear ONLY inside running headers
+        pdf_path = tmp_path / "running_header_reset.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 17):
+            pg = doc.new_page(width=595, height=842)
+            if p <= 8:
+                _insert_vn_text(pg, (72, 42), f"{p} | Phần 1: Hồ sơ khảo sát", fontsize=10)
+            else:
+                _insert_vn_text(pg, (72, 42), f"Phần 2: Phụ lục nghiệm thu — {p - 8}", fontsize=10)
+            if p in (1, 9):
+                _insert_vn_text(pg, (72, 130), f"HỒ SƠ {1 if p == 1 else 2}: TIÊU ĐỀ CHÍNH", fontsize=18, bold=True)
+            for row in range(5):
+                _insert_vn_text(
+                    pg,
+                    (72, 190 + row * 22),
+                    f"Nội dung văn bản chi tiết trang {p} dòng {row + 1} trình bày thông số kỹ thuật.",
+                    fontsize=11,
+                )
+        doc.save(str(pdf_path))
+        doc.close()
+
+        out_json = tmp_path / "probe_hdr_reset.json"
+        proc = _run_cli("probe", "--pdf", str(pdf_path), "--pages", "1-16", "--out", str(out_json))
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        manifest = json.loads(out_json.read_text(encoding="utf-8"))
+        assert 9 in manifest["recognition_chunk"]["detected_page_resets"]
+
+    def test_standalone_margin_year_does_not_mask_inline_resets_or_cause_false_resets(
+        self, tmp_path: Path
+    ) -> None:
+        """T032 (FR-012): Standalone unlabelled 4-digit years (1900..2100) in margins must
+        neither mask running-header inline page resets nor trigger false resets.
+        """
+        from _pdf_probe import _detect_printed_page_resets
+        from conftest import _insert_vn_text
+
+        # 1. Concatenated 16-page PDF with standalone bottom-margin year "2025" on every page
+        #    AND running-header inline page numbers resetting at page 9.
+        pdf_masked = tmp_path / "year_margin_with_inline_reset.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 17):
+            pg = doc.new_page(width=595, height=842)
+            if p <= 8:
+                _insert_vn_text(pg, (72, 42), f"{p} | Phần 1: Hồ sơ khảo sát", fontsize=10)
+            else:
+                _insert_vn_text(pg, (72, 42), f"Phần 2: Phụ lục nghiệm thu — {p - 8}", fontsize=10)
+            _insert_vn_text(pg, (290, 805), "2025", fontsize=10)
+            if p in (1, 9):
+                _insert_vn_text(pg, (72, 130), f"HỒ SƠ {1 if p == 1 else 2}: TIÊU ĐỀ CHÍNH", fontsize=18, bold=True)
+            for row in range(4):
+                _insert_vn_text(
+                    pg,
+                    (72, 190 + row * 22),
+                    f"Nội dung văn bản chi tiết trang {p} dòng {row + 1} trình bày thông số kỹ thuật.",
+                    fontsize=11,
+                )
+        doc.save(str(pdf_masked))
+        doc.close()
+
+        out_masked = tmp_path / "probe_year_masked.json"
+        p_m = _run_cli("probe", "--pdf", str(pdf_masked), "--pages", "1-16", "--out", str(out_masked))
+        assert p_m.returncode == 0, p_m.stderr + p_m.stdout
+        manifest_m = json.loads(out_masked.read_text(encoding="utf-8"))
+        assert manifest_m["recognition_chunk"]["detected_page_resets"] == [9]
+
+        # 2. Normal 6-page PDF where page 1 footer has standalone year "2025" and pages 2..6 have "2".."6"
+        #    -> MUST NOT trigger a false reset at page 2!
+        pdf_false = tmp_path / "year_margin_no_false_reset.pdf"
+        doc2 = pymupdf.open()
+        for p in range(1, 7):
+            pg = doc2.new_page(width=595, height=842)
+            _insert_vn_text(pg, (290, 805), "2025" if p == 1 else str(p), fontsize=10)
+            _insert_vn_text(pg, (72, 130), f"Chương {p}: Nội dung bình thường", fontsize=16, bold=True)
+            for row in range(4):
+                _insert_vn_text(pg, (72, 190 + row * 22), f"Nội dung trang {p} dòng {row + 1}.", fontsize=11)
+        doc2.save(str(pdf_false))
+        doc2.close()
+
+        out_false = tmp_path / "probe_year_false.json"
+        p_f = _run_cli("probe", "--pdf", str(pdf_false), "--pages", "1-6", "--out", str(out_false))
+        assert p_f.returncode == 0, p_f.stderr + p_f.stdout
+        manifest_f = json.loads(out_false.read_text(encoding="utf-8"))
+        assert manifest_f["recognition_chunk"]["detected_page_resets"] == []
+
+        # 3. Direct unit check on boundary years (1900, 2025, 2100 ignored when unlabelled; explicit 'Trang 2025' kept)
+        def _mk_margin(text: str, y0: float = 800.0) -> dict:
+            return {"x0": 280.0, "y0": y0, "x1": 320.0, "y1": y0 + 12.0, "text": text, "font_size": 10.0, "is_bold": False, "dir": (1.0, 0.0)}
+
+        unit_frags = {
+            1: (842.0, [_mk_margin("1900"), _mk_margin("2100")]),
+            2: (842.0, [_mk_margin("2")]),
+            3: (842.0, [_mk_margin("2025")]),
+            4: (842.0, [_mk_margin("4")]),
+        }
+        assert _detect_printed_page_resets(unit_frags) == []
+        labelled_frags = {
+            1: (842.0, [_mk_margin("Trang 2025")]),
+            2: (842.0, [_mk_margin("1")]),
+        }
+        assert _detect_printed_page_resets(labelled_frags) == [2]

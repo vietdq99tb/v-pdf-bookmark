@@ -68,9 +68,9 @@ def parse_roman(token: str) -> int | None:
 
 
 def parse_page_spec(spec: str, page_count: int) -> list[int]:
-    """Parse 1-based page specification like '1-12,240-250' into sorted unique pages.
+    """Parse 1-based page specification like '1-12,240-250', '18-', or '-3' into sorted unique pages.
 
-    Raises ValueError for empty, malformed, non-positive, reversed, or completely
+    Raises ValueError for empty, malformed, bare '-', non-positive, reversed, or completely
     out-of-range specifications.
     """
     if not isinstance(spec, str) or not spec.strip():
@@ -84,14 +84,28 @@ def parse_page_spec(spec: str, page_count: int) -> list[int]:
     for part in parts:
         if "-" in part:
             pieces = part.split("-")
-            if len(pieces) != 2 or not pieces[0].strip() or not pieces[1].strip():
+            if len(pieces) != 2:
                 raise ValueError(f"Định dạng dải trang không hợp lệ: {part!r}")
-            raw_lo = int(pieces[0].strip())
-            raw_hi = int(pieces[1].strip())
-            if raw_lo < 1 or raw_hi < 1:
-                raise ValueError(f"Số trang phải lớn hơn hoặc bằng 1: {part!r}")
-            if raw_lo > raw_hi:
-                raise ValueError(f"Dải trang ngược không hợp lệ ({raw_lo} > {raw_hi}): {part!r}")
+            left_s, right_s = pieces[0].strip(), pieces[1].strip()
+            if not left_s and not right_s:
+                raise ValueError(f"Dải trang trần '-' không hợp lệ: {part!r}")
+            if left_s and not right_s:
+                raw_lo = int(left_s)
+                if raw_lo < 1:
+                    raise ValueError(f"Số trang phải lớn hơn hoặc bằng 1: {part!r}")
+                raw_hi = page_count
+            elif not left_s and right_s:
+                raw_hi = int(right_s)
+                if raw_hi < 1:
+                    raise ValueError(f"Số trang phải lớn hơn hoặc bằng 1: {part!r}")
+                raw_lo = 1
+            else:
+                raw_lo = int(left_s)
+                raw_hi = int(right_s)
+                if raw_lo < 1 or raw_hi < 1:
+                    raise ValueError(f"Số trang phải lớn hơn hoặc bằng 1: {part!r}")
+                if raw_lo > raw_hi:
+                    raise ValueError(f"Dải trang ngược không hợp lệ ({raw_lo} > {raw_hi}): {part!r}")
             lo = max(1, raw_lo)
             hi = min(page_count, raw_hi)
             if lo <= hi:
@@ -108,6 +122,52 @@ def parse_page_spec(spec: str, page_count: int) -> list[int]:
             f"Không có trang nào thuộc phạm vi hợp lệ 1..{page_count} trong dải {spec!r}."
         )
     return sorted(pages)
+
+
+def parse_crop_spec(crop_spec: str) -> tuple[float, float, float, float]:
+    """Parse normalized crop specification 'left,top,width,height' in [0.0, 1.0] (FR-006)."""
+    if not isinstance(crop_spec, str) or not crop_spec.strip():
+        raise ValueError("Tham số --crop không được rỗng.")
+    parts = [p.strip() for p in crop_spec.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"Tham số --crop phải gồm đúng 4 số thực left,top,width,height: {crop_spec!r}")
+    try:
+        left, top, width, height = (float(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(f"Tham số --crop chứa giá trị không phải số thực: {crop_spec!r}") from exc
+
+    if not all(math.isfinite(v) for v in (left, top, width, height)):
+        raise ValueError(f"Tham số --crop phải là số thực hữu hạn: {crop_spec!r}")
+    if not (0.0 <= left < 1.0) or not (0.0 <= top < 1.0):
+        raise ValueError(f"Tọa độ left/top phải nằm trong [0.0, 1.0): {crop_spec!r}")
+    if not (0.0 < width <= 1.0) or not (0.0 < height <= 1.0):
+        raise ValueError(f"Kích thước width/height phải nằm trong (0.0, 1.0]: {crop_spec!r}")
+    if left + width > 1.0 + 1e-6 or top + height > 1.0 + 1e-6:
+        raise ValueError(f"Khung cắt vượt quá biên [0.0, 1.0]: {crop_spec!r}")
+    return (left, top, width, height)
+
+
+def summarize_page_sizes(doc: pymupdf.Document) -> list[dict[str, Any]]:
+    """Group page visual dimensions into PageSizeGroup records sorted by (-pages, first_page) (FR-014)."""
+    groups: dict[tuple[float, float], list[int]] = {}
+    for idx in range(doc.page_count):
+        rect = doc[idx].rect
+        key = (round(float(rect.width), 1), round(float(rect.height), 1))
+        if key not in groups:
+            groups[key] = [1, idx + 1]
+        else:
+            groups[key][0] += 1
+    out = [
+        {
+            "width_pt": w,
+            "height_pt": h,
+            "pages": cnt,
+            "first_page": fp,
+        }
+        for (w, h), (cnt, fp) in groups.items()
+    ]
+    out.sort(key=lambda g: (-g["pages"], g["first_page"]))
+    return out
 
 
 def get_page_mode(doc: pymupdf.Document) -> str:
@@ -130,7 +190,9 @@ def get_page_labels_safe(doc: pymupdf.Document) -> list[dict[str, Any]]:
 
 
 def audit_signatures(doc: pymupdf.Document) -> dict[str, Any]:
-    """3-layer digital signature detector (SigFlags, signature widgets, /Sig xrefs)."""
+    """7-vector digital signature detector (SigFlags, signature widgets, /Sig xrefs,
+    catalog /Perms, /DocTimeStamp, /ByteRange+/Contents, and recursive AcroForm.Fields /FT /Sig).
+    """
     sigflags = 0
     try:
         sf = doc.get_sigflags()
@@ -153,32 +215,150 @@ def audit_signatures(doc: pymupdf.Document) -> dict[str, Any]:
                 signed_widget_count += 1
 
     sig_xref_count = 0
+    doctimestamp_count = 0
+    byterange_sig_count = 0
     try:
         xref_len = doc.xref_length()
         for xref in range(1, xref_len):
             t_kind, t_val = doc.xref_get_key(xref, "Type")
             ft_kind, ft_val = doc.xref_get_key(xref, "FT")
+            sf_kind, sf_val = doc.xref_get_key(xref, "SubFilter")
+            br_kind, _br_val = doc.xref_get_key(xref, "ByteRange")
+            ct_kind, _ct_val = doc.xref_get_key(xref, "Contents")
             if (t_kind == "name" and t_val == "/Sig") or (ft_kind == "name" and ft_val == "/Sig"):
                 sig_xref_count += 1
+            if (t_kind == "name" and t_val == "/DocTimeStamp") or (
+                sf_kind == "name" and sf_val == "/ETSI.RFC3161"
+            ):
+                doctimestamp_count += 1
+            if br_kind != "null" and ct_kind != "null":
+                byterange_sig_count += 1
     except Exception:
         pass
 
-    has_signature = (sigflags > 0) or (signed_widget_count > 0) or (sig_xref_count > 0)
+    # Vector 4: Catalog /Perms lock dictionary (/DocMDP, /UR3, /UR)
+    has_perms_lock = False
+    try:
+        cat_xref = doc.pdf_catalog()
+        pk, pv = doc.xref_get_key(cat_xref, "Perms")
+        if pk == "xref":
+            perms_xref = int(str(pv).split()[0])
+            for lock_key in ("DocMDP", "UR3", "UR"):
+                lk, _lv = doc.xref_get_key(perms_xref, lock_key)
+                if lk != "null":
+                    has_perms_lock = True
+                    break
+        elif pk == "dict":
+            for lock_key in ("DocMDP", "UR3", "UR"):
+                lk, _lv = doc.xref_get_key(cat_xref, f"Perms/{lock_key}")
+                if lk != "null":
+                    has_perms_lock = True
+                    break
+    except Exception:
+        has_perms_lock = False
+
+    # Vector 7: Cycle-safe recursive AcroForm -> Fields -> Kids inheritable /FT /Sig
+    inherited_acroform_sig_count = 0
+    try:
+        cat_xref = doc.pdf_catalog()
+        af_k, af_v = doc.xref_get_key(cat_xref, "AcroForm")
+        fields_refs: list[int] = []
+        raw_af_obj = ""
+        if af_k == "xref":
+            af_xref = int(str(af_v).split()[0])
+            raw_af_obj = doc.xref_object(af_xref, compressed=False)
+            fk, fv = doc.xref_get_key(af_xref, "Fields")
+            if fk == "array":
+                fields_refs = [int(m.group(1)) for m in re.finditer(r"(\d+)\s+0\s+R", str(fv))]
+            elif fk == "xref":
+                arr_xref = int(str(fv).split()[0])
+                fields_refs = [
+                    int(m.group(1))
+                    for m in re.finditer(r"(\d+)\s+0\s+R", doc.xref_object(arr_xref, compressed=False))
+                ]
+        elif af_k == "dict":
+            raw_af_obj = str(af_v)
+            fk, fv = doc.xref_get_key(cat_xref, "AcroForm/Fields")
+            if fk == "array":
+                fields_refs = [int(m.group(1)) for m in re.finditer(r"(\d+)\s+0\s+R", str(fv))]
+            elif fk == "xref":
+                arr_xref = int(str(fv).split()[0])
+                fields_refs = [
+                    int(m.group(1))
+                    for m in re.finditer(r"(\d+)\s+0\s+R", doc.xref_object(arr_xref, compressed=False))
+                ]
+
+        visited: set[int] = set()
+
+        def _walk_field(fxref: int, inherited_ft: str | None) -> None:
+            nonlocal inherited_acroform_sig_count
+            if fxref <= 0 or fxref in visited:
+                return
+            visited.add(fxref)
+            ft_k, ft_v = doc.xref_get_key(fxref, "FT")
+            own_ft = str(ft_v) if ft_k == "name" else None
+            eff_ft = own_ft or inherited_ft
+            kids_k, kids_v = doc.xref_get_key(fxref, "Kids")
+            kid_refs: list[int] = []
+            if kids_k == "array":
+                kid_refs = [int(m.group(1)) for m in re.finditer(r"(\d+)\s+0\s+R", str(kids_v))]
+            elif kids_k == "xref":
+                k_arr_xref = int(str(kids_v).split()[0])
+                kid_refs = [
+                    int(m.group(1))
+                    for m in re.finditer(r"(\d+)\s+0\s+R", doc.xref_object(k_arr_xref, compressed=False))
+                ]
+            if not kid_refs:
+                if eff_ft == "/Sig" and inherited_ft == "/Sig" and own_ft is None:
+                    inherited_acroform_sig_count += 1
+            else:
+                for kr in kid_refs:
+                    _walk_field(kr, eff_ft)
+
+        for fref in fields_refs:
+            _walk_field(fref, None)
+
+        if inherited_acroform_sig_count == 0 and not fields_refs and raw_af_obj:
+            if re.search(r"/FT\s*/Sig\b", raw_af_obj) and re.search(r"/Kids\s*\[", raw_af_obj):
+                inherited_acroform_sig_count = 1
+    except Exception:
+        pass
+
+    has_signature = (
+        (sigflags > 0)
+        or (signed_widget_count > 0)
+        or (sig_xref_count > 0)
+        or has_perms_lock
+        or (doctimestamp_count > 0)
+        or (byterange_sig_count > 0)
+        or (inherited_acroform_sig_count > 0)
+    )
     return {
         "has_signature": has_signature,
         "sigflags": sigflags,
         "signed_widget_count": signed_widget_count,
         "sig_xref_count": sig_xref_count,
+        "has_perms_lock": has_perms_lock,
+        "doctimestamp_count": doctimestamp_count,
+        "byterange_sig_count": byterange_sig_count,
+        "inherited_acroform_sig_count": inherited_acroform_sig_count,
     }
 
 
+_TOC_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_TOC_LITERAL_ESCAPE_RE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})")
+_TOC_SCANNER_BULLET_TRAIL_RE = re.compile(r"[\u2219\u00b7\u2022\u25cf\u25aa]\s*$")
+_TOC_SCANNER_BULLET_RUN_RE = re.compile(r"[\u2219\u00b7\u2022\u25cf\u25aa]{2,}")
+
+
 def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
-    """Classify pre-existing outline into empty | healthy | flat | broken."""
-    raw_toc = doc.get_toc(simple=True) or []
-    count = len(raw_toc)
+    """Deeply audit pre-existing outline into empty | healthy | flat | broken with quality_flags (FR-003)."""
+    raw_toc_full = doc.get_toc(simple=False) or []
+    count = len(raw_toc_full)
     if count == 0:
         return {
             "status": "empty",
+            "quality_flags": [],
             "count": 0,
             "max_depth": 0,
             "invalid_page_count": 0,
@@ -186,24 +366,88 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
         }
 
     page_count = doc.page_count
-    max_depth = max(int(item[0]) for item in raw_toc)
-    invalid_pages = sum(1 for item in raw_toc if not (1 <= int(item[2]) <= page_count))
-    unique_pages = len({int(item[2]) for item in raw_toc})
-    sample = [[int(i[0]), normalize_nfc(str(i[1])), int(i[2])] for i in raw_toc[:15]]
+    max_depth = max(int(item[0]) for item in raw_toc_full)
+    invalid_pages = 0
+    unique_pages: set[int] = set()
+    flags_set: set[str] = set()
+    scanner_bullet_hits = 0
+    to_y_vals: list[float] = []
+    valid_page_heights: list[float] = []
 
-    # Broken outline heuristics: trivially 1-2 placeholder nodes, invalid pages, or all pointing to p.1
+    for item in raw_toc_full:
+        raw_title = str(item[1])
+        pg = int(item[2])
+        dest = item[3] if len(item) >= 4 and isinstance(item[3], dict) else {}
+        kind = dest.get("kind", pymupdf.LINK_GOTO)
+
+        if 1 <= pg <= page_count:
+            unique_pages.add(pg)
+        else:
+            invalid_pages += 1
+
+        # 1. Dead or unresolved destination check
+        if kind in (pymupdf.LINK_NONE, 0):
+            flags_set.add("dead_dest")
+        elif kind == pymupdf.LINK_NAMED:
+            dest_pg = dest.get("page", -1)
+            if not (1 <= pg <= page_count) or (isinstance(dest_pg, int) and dest_pg < 0):
+                flags_set.add("dead_dest")
+        elif not (1 <= pg <= page_count):
+            flags_set.add("dead_dest")
+
+        # 2. Control/NUL characters or literal \u00xx/\x00 escapes in raw title
+        if _TOC_CONTROL_CHAR_RE.search(raw_title):
+            flags_set.add("nul_or_control_title")
+        if _TOC_LITERAL_ESCAPE_RE.search(raw_title):
+            flags_set.add("literal_escape_title")
+
+        # 3. Scanner bullet noise in raw title
+        if _TOC_SCANNER_BULLET_TRAIL_RE.search(raw_title) or _TOC_SCANNER_BULLET_RUN_RE.search(raw_title):
+            scanner_bullet_hits += 1
+            flags_set.add("scanner_bullet_title")
+
+        # 4. Collect destination Y coordinate for abnormal_fixed_y check
+        if 1 <= pg <= page_count and kind == pymupdf.LINK_GOTO:
+            to_pt = dest.get("to")
+            if to_pt is not None:
+                y_coord: float | None = None
+                if hasattr(to_pt, "y"):
+                    y_coord = float(to_pt.y)
+                elif isinstance(to_pt, (tuple, list)) and len(to_pt) >= 2:
+                    y_coord = float(to_pt[1])
+                if y_coord is not None and math.isfinite(y_coord):
+                    to_y_vals.append(round(y_coord, 1))
+                    valid_page_heights.append(float(doc[pg - 1].rect.height))
+
+    # Gate abnormal_fixed_y strictly on count >= 3, >= 80% identical Y, AND (y < 0.0 or y > 0.40 * page_h)
+    # so valid PyMuPDF page-level zoom=0 outlines (to.y == 0.0 or 36.0) ALWAYS produce quality_flags == [].
+    if count >= 3 and len(to_y_vals) >= 3 and valid_page_heights:
+        top_y, freq = Counter(to_y_vals).most_common(1)[0]
+        sorted_h = sorted(valid_page_heights)
+        ref_page_height = sorted_h[len(sorted_h) // 2]
+        if (freq / len(to_y_vals)) >= 0.80 and (top_y < 0.0 or top_y > ref_page_height * 0.40):
+            flags_set.add("abnormal_fixed_y")
+
+    quality_flags = sorted(flags_set)
+    sample = [[int(i[0]), normalize_nfc(str(i[1])), int(i[2])] for i in raw_toc_full[:15]]
+
+    # Broken outline heuristics: severe quality flags, trivially 1-2 placeholder nodes, invalid pages, or all p.1
     trivial_titles = {"cover", "untitled", "document", "page 1", "bìa", "trang bìa"}
     is_trivial_single = count == 1 and (
-        str(raw_toc[0][1]).strip().lower() in trivial_titles
-        or str(raw_toc[0][1]).strip().lower().endswith(".pdf")
-        or str(raw_toc[0][1]).strip().lower().endswith(".docx")
+        str(raw_toc_full[0][1]).strip().lower() in trivial_titles
+        or str(raw_toc_full[0][1]).strip().lower().endswith(".pdf")
+        or str(raw_toc_full[0][1]).strip().lower().endswith(".docx")
     )
+    has_severe_flag = bool(
+        flags_set & {"dead_dest", "nul_or_control_title", "literal_escape_title", "abnormal_fixed_y"}
+    ) or (scanner_bullet_hits / count >= 0.50)
 
     if (
         invalid_pages > 0
+        or has_severe_flag
         or is_trivial_single
-        or (count >= 3 and unique_pages <= 1)
-        or (count >= 2 and unique_pages <= 1 and page_count >= 5)
+        or (count >= 3 and len(unique_pages) <= 1)
+        or (count >= 2 and len(unique_pages) <= 1 and page_count >= 5)
     ):
         status = "broken"
     elif max_depth <= 1 and count >= 4:
@@ -215,6 +459,7 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
 
     return {
         "status": status,
+        "quality_flags": quality_flags,
         "count": count,
         "max_depth": max_depth,
         "invalid_page_count": invalid_pages,
@@ -223,8 +468,11 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
 
 
 def _extract_decoded_fragments(page: pymupdf.Page) -> list[dict[str, Any]]:
-    """Extract line-level decoded text fragments with geometry and style metadata."""
-    fragments: list[dict[str, Any]] = []
+    """Extract line-level decoded text fragments with geometry, style metadata,
+    decorative-rule filtering (>36pt), 4pt bold-shadow deduplication (preserving
+    stacked Vietnamese diacritics & legacy spans), and inline sub/superscript merging (FR-011).
+    """
+    raw_fragments: list[dict[str, Any]] = []
     text_dict = page.get_text("dict")
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
@@ -238,35 +486,143 @@ def _extract_decoded_fragments(page: pymupdf.Page) -> list[dict[str, Any]]:
             sizes: list[float] = []
             bold_chars = 0
             total_chars = 0
+            prev_sp_sig: tuple[str, float, float] | None = None
+            line_x0 = float("inf")
+            line_y0 = float("inf")
+            line_x1 = float("-inf")
+            line_y1 = float("-inf")
+
             for sp in spans:
                 txt = decode_span_text(sp.get("text", ""), sp.get("font", ""))
                 if not txt:
                     continue
+                sp_stripped = txt.strip()
+                sp_bbox = sp.get("bbox") or line.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                sp_x0, sp_y0, sp_x1, sp_y1 = (float(sp_bbox[0]), float(sp_bbox[1]), float(sp_bbox[2]), float(sp_bbox[3]))
+                sp_size = float(sp.get("size", 11.0))
+                sp_h = max(sp_y1 - sp_y0, sp_size)
+
+                # Skip giant decorative rule/brace glyphs (> 36pt tall & non-alnum or <= 2 non-alnum chars)
+                if sp_h > 36.0 and (not any(ch.isalnum() for ch in sp_stripped) or (len(sp_stripped) <= 2 and not sp_stripped.isalnum())):
+                    continue
+
+                # Span-level 4pt bold-shadow deduplication (len >= 2 + exact decoded NFC text protects stacked VN diacritics)
+                if (
+                    prev_sp_sig is not None
+                    and len(sp_stripped) >= 2
+                    and sp_stripped == prev_sp_sig[0]
+                    and abs(sp_y0 - prev_sp_sig[2]) <= 2.0
+                    and abs(sp_x0 - prev_sp_sig[1]) <= 4.0
+                ):
+                    bold_chars += len(sp_stripped)
+                    continue
+
+                if sp_stripped:
+                    prev_sp_sig = (sp_stripped, sp_x0, sp_y0)
+
                 parts.append(txt)
-                n_ch = len(txt.strip())
+                n_ch = len(sp_stripped)
                 total_chars += n_ch
-                sizes.append(float(sp.get("size", 11.0)))
+                sizes.append(sp_size)
+                line_x0 = min(line_x0, sp_x0)
+                line_y0 = min(line_y0, sp_y0)
+                line_x1 = max(line_x1, sp_x1)
+                line_y1 = max(line_y1, sp_y1)
                 flags = int(sp.get("flags", 0))
                 font_low = str(sp.get("font", "")).lower()
                 if (flags & 16) or ("bold" in font_low) or ("bd" in font_low) or font_low.endswith("b"):
                     bold_chars += n_ch
+
             merged = "".join(parts).strip()
             if not merged:
                 continue
             bbox = line.get("bbox", (0.0, 0.0, 0.0, 0.0))
-            fragments.append(
+            if line_x0 == float("inf"):
+                line_x0, line_y0, line_x1, line_y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+            raw_fragments.append(
                 {
-                    "x0": float(bbox[0]),
-                    "y0": float(bbox[1]),
-                    "x1": float(bbox[2]),
-                    "y1": float(bbox[3]),
+                    "x0": line_x0,
+                    "y0": line_y0,
+                    "x1": line_x1,
+                    "y1": line_y1,
                     "text": normalize_nfc(merged),
                     "font_size": round(max(sizes) if sizes else 11.0, 2),
                     "is_bold": bold_chars > 0 and bold_chars >= total_chars * 0.5,
                     "dir": (float(direction[0]), float(direction[1])),
                 }
             )
-    return fragments
+
+    if len(raw_fragments) <= 1:
+        return raw_fragments
+
+    # Line-level 4pt bold-shadow deduplication (horizontal lines, len >= 2, exact decoded NFC match)
+    raw_fragments.sort(key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
+    deduped: list[dict[str, Any]] = []
+    for frag in raw_fragments:
+        ftxt = frag["text"].strip()
+        is_shadow = False
+        if len(ftxt) >= 2 and abs(frag["dir"][1]) <= 0.05:
+            for prev in reversed(deduped):
+                if frag["y0"] - prev["y0"] > 3.0:
+                    break
+                if (
+                    abs(frag["y0"] - prev["y0"]) <= 2.0
+                    and abs(frag["x0"] - prev["x0"]) <= 4.0
+                    and prev["text"].strip() == ftxt
+                ):
+                    prev["is_bold"] = True
+                    prev["x1"] = max(prev["x1"], frag["x1"])
+                    is_shadow = True
+                    break
+        if not is_shadow:
+            deduped.append(frag)
+
+    # Merge short inline raised superscript and lowered subscript fragments (len <= 3,
+    # font_size <= host["font_size"] - 1.5) against all non-consumed horizontal hosts
+    # regardless of y0 sort order (raised superscripts have sup.y0 < host.y0) (FR-011).
+    consumed: set[int] = set()
+    cand_order = sorted(
+        range(len(deduped)),
+        key=lambda idx: (round(deduped[idx]["x0"], 1), round(deduped[idx]["y0"], 1)),
+    )
+    for i in cand_order:
+        if i in consumed:
+            continue
+        frag = deduped[i]
+        ftxt = frag["text"].strip()
+        if len(ftxt) > 3 or abs(frag["dir"][1]) > 0.05:
+            continue
+        f_mid_y = (frag["y0"] + frag["y1"]) * 0.5
+        best_host_idx: int | None = None
+        best_score: tuple[float, float] | None = None
+        for j, host in enumerate(deduped):
+            if j == i or j in consumed:
+                continue
+            if abs(host["dir"][1]) > 0.05:
+                continue
+            if frag["font_size"] > host["font_size"] - 1.5:
+                continue
+            dx = frag["x0"] - host["x1"]
+            max_dx = max(4.5, min(6.0, host["font_size"] * 0.35))
+            if not (-2.0 <= dx <= max_dx):
+                continue
+            h_mid_y = (host["y0"] + host["y1"]) * 0.5
+            v_tol = max(6.0, host["font_size"] * 0.70)
+            v_pad = max(2.0, host["font_size"] * 0.20)
+            vert_overlap = (frag["y1"] >= host["y0"] - v_pad) and (frag["y0"] <= host["y1"] + v_pad)
+            if vert_overlap and abs(f_mid_y - h_mid_y) <= v_tol:
+                score = (abs(dx), abs(f_mid_y - h_mid_y))
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_host_idx = j
+        if best_host_idx is not None:
+            host = deduped[best_host_idx]
+            host["text"] = normalize_nfc(host["text"] + ftxt)
+            host["x1"] = max(host["x1"], frag["x1"])
+            consumed.add(i)
+
+    merged_frags = [frag for idx, frag in enumerate(deduped) if idx not in consumed]
+    return merged_frags
 
 
 def _front_and_back_windows(page_count: int) -> tuple[list[int], list[int]]:
@@ -400,6 +756,11 @@ def extract_tier1_links(doc: pymupdf.Document) -> dict[str, Any]:
     }
 
 
+_CURRENCY_PREFIX_END_RE = re.compile(r"(?:[$€£¥₫]|(?:us\$|usd|vnd|vnđ|eur))\s*$", re.IGNORECASE)
+_DECIMAL_PREFIX_END_RE = re.compile(r"\d[.,]\s*$")
+_PERCENT_OR_CURRENCY_TOK_RE = re.compile(r"^(?:%|đ|₫|vnd|vnđ|usd|eur|đồng)$", re.IGNORECASE)
+
+
 def _is_index_page(fragments: list[dict[str, Any]]) -> bool:
     """Detect whether a page is an Index, List of Figures/Tables, or References page."""
     if not fragments:
@@ -415,6 +776,37 @@ def _is_index_page(fragments: list[dict[str, Any]]) -> bool:
     if len(fragments) >= 4 and multi_page_hits / len(fragments) >= 0.40:
         return True
     return False
+
+
+def _split_toc_before_auxiliary(
+    fragments: list[dict[str, Any]],
+    page_num: int,
+    page_height: float,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Split a shared page containing main ToC lines above an auxiliary header
+    (DANH MỤC HÌNH / DANH MỤC BẢNG / CHỈ MỤC / INDEX) so main ToC entries are kept (FR-010).
+    """
+    if not fragments:
+        return fragments, False
+    ordered = sorted(fragments, key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
+    aux_y0: float | None = None
+    for f in ordered:
+        if _INDEX_HEADER_RE.match(f["text"]):
+            aux_y0 = float(f["y0"])
+            break
+    if aux_y0 is None:
+        return fragments, False
+
+    above = [f for f in fragments if float(f["y0"]) < aux_y0 - 2.0]
+    if not above:
+        return fragments, False
+
+    has_toc_hdr_above = any(_TOC_HEADER_RE.match(f["text"]) for f in above)
+    parsed_above = _parse_column_toc_lines(above, page_num, page_height)
+    toc_lines_above = [ln for ln in parsed_above if ln.get("trailing_page") is not None]
+    if (has_toc_hdr_above and len(toc_lines_above) >= 1) or len(toc_lines_above) >= 2:
+        return above, True
+    return fragments, False
 
 
 def _split_column_fragments(
@@ -474,6 +866,29 @@ def _parse_column_toc_lines(
         else:
             rows.append([frag])
 
+    # Detect right-aligned folio X rail across multi-fragment rows (FR-010)
+    folio_x1s: list[float] = []
+    for row in rows:
+        if len(row) >= 2:
+            row_sorted = sorted(row, key=lambda f: f["x0"])
+            last = row_sorted[-1]
+            prev = row_sorted[-2]
+            tok = last["text"].strip()
+            if (
+                _PAGE_TOKEN_RE.match(tok)
+                and (last["x0"] - prev["x1"]) >= 8.0
+                and not _CURRENCY_PREFIX_END_RE.search(prev["text"])
+                and not _DECIMAL_PREFIX_END_RE.search(prev["text"])
+            ):
+                folio_x1s.append(round(float(last["x1"]), 1))
+
+    rail_x1: float | None = None
+    if len(folio_x1s) >= 2:
+        best_cluster_x = max(folio_x1s, key=lambda x: sum(1 for o in folio_x1s if abs(o - x) <= 12.0))
+        cluster_hits = sum(1 for o in folio_x1s if abs(o - best_cluster_x) <= 12.0)
+        if cluster_hits >= 2:
+            rail_x1 = best_cluster_x
+
     raw_lines: list[dict[str, Any]] = []
     for row in rows:
         row.sort(key=lambda f: f["x0"])
@@ -485,10 +900,19 @@ def _parse_column_toc_lines(
             prev = row[-2]
             gap = last["x0"] - prev["x1"]
             last_tok = last["text"].strip()
+            prev_txt = prev["text"].strip()
+            on_rail = rail_x1 is not None and abs(float(last["x1"]) - rail_x1) <= 12.0
+            min_gap = 8.0 if on_rail else 14.0
+            is_guarded_currency_or_decimal = (
+                bool(_CURRENCY_PREFIX_END_RE.search(prev_txt))
+                or bool(_DECIMAL_PREFIX_END_RE.search(prev_txt))
+                or bool(_PERCENT_OR_CURRENCY_TOK_RE.match(last_tok))
+            )
             if (
-                gap >= 14.0
+                gap >= min_gap
                 and _PAGE_TOKEN_RE.match(last_tok)
-                and not _YEAR_RANGE_RE.search(f"{prev['text']} {last_tok}")
+                and not is_guarded_currency_or_decimal
+                and not _YEAR_RANGE_RE.search(f"{prev_txt} {last_tok}")
             ):
                 trailing_page = last_tok
                 title_parts = [f["text"] for f in row[:-1]]
@@ -509,12 +933,16 @@ def _parse_column_toc_lines(
                     joined = cand_title
                     trailing_page = cand_page
             else:
-                # Guard against bare year-range wrap lines like "2025 -   2030"
+                # Guard against bare year-range wrap lines and trailing currency/decimal tokens
                 m_sp = _SPACED_PAGE_SPLIT_RE.match(joined)
                 if m_sp and not _YEAR_RANGE_RE.search(joined):
                     cand_title = m_sp.group(1).strip()
                     cand_page = m_sp.group(2).strip()
-                    if cand_title:
+                    if (
+                        cand_title
+                        and not _CURRENCY_PREFIX_END_RE.search(cand_title)
+                        and not _DECIMAL_PREFIX_END_RE.search(cand_title)
+                    ):
                         joined = cand_title
                         trailing_page = cand_page
 
@@ -587,15 +1015,35 @@ def _trailing_pages_look_monotonic(lines: list[dict[str, Any]]) -> bool:
 
 
 def extract_tier2_printed_toc(doc: pymupdf.Document) -> dict[str, Any]:
-    """Tier 2: Scan front & back windows for printed ToC while excluding Index/References."""
+    """Tier 2: Scan front & back windows for printed ToC with mixed ToC+Index boundary
+    splitting and contiguous seed-cluster expansion while excluding Index/References (FR-010).
+    """
     page_count = doc.page_count
     front, back = _front_and_back_windows(page_count)
     scan_pages = sorted(set(front + back))
     midpoint = page_count / 2.0
 
-    candidate_pages: list[int] = []
-    excluded_index_pages: list[int] = []
-    all_lines: list[dict[str, Any]] = []
+    lines_by_page: dict[int, list[dict[str, Any]]] = {}
+    excluded_index_pages: set[int] = set()
+
+    def _inspect_toc_page(pnum: int) -> tuple[bool, bool, list[dict[str, Any]], int]:
+        """Return (is_index_only, has_toc_header, lines_with_page, total_page_lines)."""
+        page = doc[pnum - 1]
+        frags = _extract_decoded_fragments(page)
+        if not frags:
+            return False, False, [], 0
+        # Split shared ToC + auxiliary page (retaining main ToC lines above DANH MỤC HÌNH/INDEX)
+        frags, was_split = _split_toc_before_auxiliary(frags, pnum, float(page.rect.height))
+        if not was_split and _is_index_page(frags):
+            return True, False, [], 0
+        top_frags = sorted(frags, key=lambda f: f["y0"])[:6]
+        has_toc_header = any(_TOC_HEADER_RE.match(f["text"]) for f in top_frags)
+        columns = _split_column_fragments(frags, float(page.rect.width))
+        page_lines: list[dict[str, Any]] = []
+        for col in columns:
+            page_lines.extend(_parse_column_toc_lines(col, pnum, float(page.rect.height)))
+        lines_with_page = [ln for ln in page_lines if ln.get("trailing_page") is not None]
+        return False, has_toc_header, lines_with_page, len(page_lines)
 
     in_toc_continuation = False
     last_toc_page = -1
@@ -604,26 +1052,14 @@ def extract_tier2_printed_toc(doc: pymupdf.Document) -> dict[str, Any]:
         if last_toc_page != -1 and pnum > last_toc_page + 1:
             in_toc_continuation = False
 
-        page = doc[pnum - 1]
-        frags = _extract_decoded_fragments(page)
-        if not frags:
+        is_idx, has_toc_header, lines_with_page, total_lines = _inspect_toc_page(pnum)
+        if is_idx:
+            excluded_index_pages.add(pnum)
             in_toc_continuation = False
             continue
-
-        if _is_index_page(frags):
-            excluded_index_pages.append(pnum)
+        if total_lines == 0:
             in_toc_continuation = False
             continue
-
-        top_frags = sorted(frags, key=lambda f: f["y0"])[:6]
-        has_toc_header = any(_TOC_HEADER_RE.match(f["text"]) for f in top_frags)
-
-        columns = _split_column_fragments(frags, page.rect.width)
-        page_lines: list[dict[str, Any]] = []
-        for col in columns:
-            page_lines.extend(_parse_column_toc_lines(col, pnum, page.rect.height))
-
-        lines_with_page = [ln for ln in page_lines if ln.get("trailing_page") is not None]
 
         is_toc = False
         if has_toc_header and len(lines_with_page) >= 1:
@@ -632,16 +1068,44 @@ def extract_tier2_printed_toc(doc: pymupdf.Document) -> dict[str, Any]:
             is_toc = True
         elif len(lines_with_page) >= 4 and _trailing_pages_look_monotonic(lines_with_page):
             # Headerless ToC heuristic: majority of lines have trailing page numbers
-            if len(lines_with_page) / max(1, len(page_lines)) >= 0.55:
+            if len(lines_with_page) / max(1, total_lines) >= 0.55:
                 is_toc = True
 
         if is_toc:
-            candidate_pages.append(pnum)
-            all_lines.extend(lines_with_page)
+            lines_by_page[pnum] = lines_with_page
             in_toc_continuation = True
             last_toc_page = pnum
         else:
             in_toc_continuation = False
+
+    # Contiguous ToC seed-cluster expansion (±1 adjacent pages around verified ToC pages)
+    frontier = list(sorted(lines_by_page.keys()))
+    checked_adj: set[int] = set(lines_by_page.keys()) | excluded_index_pages
+    while frontier:
+        seed = frontier.pop(0)
+        for adj in (seed - 1, seed + 1):
+            if adj < 1 or adj > page_count or adj in checked_adj:
+                continue
+            checked_adj.add(adj)
+            is_idx, has_hdr, adj_lines, adj_total = _inspect_toc_page(adj)
+            if is_idx:
+                excluded_index_pages.add(adj)
+                continue
+            if (
+                (has_hdr and len(adj_lines) >= 1)
+                or (
+                    len(adj_lines) >= 2
+                    and _trailing_pages_look_monotonic(adj_lines)
+                    and (len(adj_lines) / max(1, adj_total) >= 0.50)
+                )
+            ):
+                lines_by_page[adj] = adj_lines
+                frontier.append(adj)
+
+    candidate_pages = sorted(lines_by_page.keys())
+    all_lines: list[dict[str, Any]] = []
+    for pnum in candidate_pages:
+        all_lines.extend(lines_by_page[pnum])
 
     if not candidate_pages:
         location = "none"
@@ -658,9 +1122,20 @@ def extract_tier2_printed_toc(doc: pymupdf.Document) -> dict[str, Any]:
     return {
         "location": location,
         "candidate_pages": candidate_pages,
-        "excluded_index_pages": excluded_index_pages,
+        "excluded_index_pages": sorted(excluded_index_pages),
         "lines": all_lines,
     }
+
+
+def _compute_crop_rect(page: pymupdf.Page, crop_box: tuple[float, float, float, float]) -> pymupdf.Rect:
+    left, top, width, height = crop_box
+    r = page.rect
+    return pymupdf.Rect(
+        r.x0 + left * r.width,
+        r.y0 + top * r.height,
+        min(r.x1, r.x0 + (left + width) * r.width),
+        min(r.y1, r.y0 + (top + height) * r.height),
+    )
 
 
 def render_pages(
@@ -670,9 +1145,16 @@ def render_pages(
     *,
     mode: str = "single",
     dpi: int | None = None,
+    crop: str | tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
-    """Render target PDF pages as 2x2 grid contact sheets (96 DPI) or single PNGs (>=180 DPI)."""
+    """Render target PDF pages as opaque RGB 2x2 grid contact sheets (96 DPI) or single PNGs (>=180 DPI)."""
     target_pages = parse_page_spec(pages_spec, doc.page_count)
+    crop_box: tuple[float, float, float, float] | None = None
+    if isinstance(crop, str):
+        crop_box = parse_crop_spec(crop)
+    elif crop is not None:
+        crop_box = parse_crop_spec(",".join(str(v) for v in crop))
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -682,7 +1164,11 @@ def render_pages(
     if mode == "single":
         for pnum in target_pages:
             page = doc[pnum - 1]
-            pix = page.get_pixmap(dpi=resolved_dpi)
+            clip_rect = _compute_crop_rect(page, crop_box) if crop_box is not None else None
+            if clip_rect is not None:
+                pix = page.get_pixmap(dpi=resolved_dpi, clip=clip_rect, alpha=False)
+            else:
+                pix = page.get_pixmap(dpi=resolved_dpi, alpha=False)
             img_file = out_path / f"page_{pnum:04d}.png"
             pix.save(str(img_file))
             files_out.append(
@@ -698,7 +1184,8 @@ def render_pages(
         # 2x2 grid contact sheet using PyMuPDF vector composition (0 Pillow dependency)
         for grid_idx in range(0, len(target_pages), 4):
             batch = target_pages[grid_idx : grid_idx + 4]
-            ref_rect = doc[batch[0] - 1].rect
+            ref_page = doc[batch[0] - 1]
+            ref_rect = _compute_crop_rect(ref_page, crop_box) if crop_box is not None else ref_page.rect
             cell_w = ref_rect.width
             cell_h = ref_rect.height
             sheet_doc = pymupdf.open()
@@ -710,8 +1197,12 @@ def render_pages(
                 pymupdf.Rect(cell_w, cell_h, cell_w * 2, cell_h * 2),
             ]
             for slot_rect, pnum in zip(slots, batch):
-                sheet_page.show_pdf_page(slot_rect, doc, pnum - 1)
-            pix = sheet_page.get_pixmap(dpi=resolved_dpi)
+                if crop_box is not None:
+                    p_clip = _compute_crop_rect(doc[pnum - 1], crop_box)
+                    sheet_page.show_pdf_page(slot_rect, doc, pnum - 1, clip=p_clip)
+                else:
+                    sheet_page.show_pdf_page(slot_rect, doc, pnum - 1)
+            pix = sheet_page.get_pixmap(dpi=resolved_dpi, alpha=False)
             sheet_doc.close()
             img_file = out_path / f"grid_{(grid_idx // 4) + 1:03d}_p{batch[0]:04d}-{batch[-1]:04d}.png"
             pix.save(str(img_file))
@@ -729,6 +1220,7 @@ def render_pages(
         "status": "OK",
         "mode": mode,
         "dpi": resolved_dpi,
+        "crop": list(crop_box) if crop_box is not None else None,
         "files": files_out,
     }
 
@@ -907,24 +1399,78 @@ def _detect_sliding_window_chrome(
     return to_strip, stripped_patterns
 
 
+_INLINE_PREFIX_PAGE_RE = re.compile(r"^\s*(\d{1,4})(?:\s*[|\-–—·•:]\s+|\s{2,})\S")
+_INLINE_SUFFIX_PAGE_RE = re.compile(
+    r"\S(?:\s*[|\-–—·•:]\s+|\s{2,})(?:(?:trang|page|tr\.?|p\.?)\s+)?(\d{1,4})\s*$",
+    re.IGNORECASE,
+)
+
+
+def extract_inline_margin_page_number(text: str) -> int | None:
+    """Extract a printed page number from a standalone or running-header prefix/suffix margin line,
+    guarding against decimals (2.0) and 4-digit years (1900..2100) (FR-012).
+    """
+    s = (text or "").strip()
+    if not s:
+        return None
+
+    m_stand = re.fullmatch(r"(?:(trang|page|tr\.?|p\.?)\s*)?(\d{1,4})", s, re.IGNORECASE)
+    if m_stand:
+        has_label = bool(m_stand.group(1))
+        n = int(m_stand.group(2))
+        if n < 1:
+            return None
+        if not has_label and 1900 <= n <= 2100:
+            return None
+        return n
+
+    if not re.match(r"^\s*\d+[.,]\d+", s):
+        m_pre = _INLINE_PREFIX_PAGE_RE.match(s)
+        if m_pre:
+            n = int(m_pre.group(1))
+            if 1 <= n <= 9999 and not (1900 <= n <= 2100):
+                return n
+
+    if not re.search(r"\d+[.,]\d+\s*$", s) and not _YEAR_RANGE_RE.search(s):
+        m_suf = _INLINE_SUFFIX_PAGE_RE.search(s)
+        if m_suf:
+            n = int(m_suf.group(1))
+            if 1 <= n <= 9999 and not (1900 <= n <= 2100):
+                return n
+
+    return None
+
+
 def _detect_printed_page_resets(
     page_frags: dict[int, tuple[float, list[dict[str, Any]]]],
 ) -> list[int]:
-    """Detect physical pages where standalone printed page numbers reset back to 1 (concatenated docs)."""
+    """Detect physical pages where standalone or running-header inline printed page numbers
+    reset back to 1 (concatenated docs) (FR-012).
+    """
     printed_by_page: list[tuple[int, int]] = []
     for pnum in sorted(page_frags.keys()):
         page_h, frags = page_frags[pnum]
         top_cut = page_h * 0.12
         bot_cut = page_h * 0.88
-        margin_nums: list[int] = []
+        standalone_nums: list[int] = []
+        inline_nums: list[int] = []
         for frag in frags:
             if frag["y0"] <= top_cut or frag["y1"] >= bot_cut:
-                m = re.fullmatch(r"\s*(?:trang|page)?\s*(\d{1,4})\s*", frag["text"].strip(), re.IGNORECASE)
+                txt = frag["text"].strip()
+                m = re.fullmatch(r"\s*(?:(trang|page|tr\.?|p\.?)\s*)?(\d{1,4})\s*", txt, re.IGNORECASE)
                 if m:
-                    margin_nums.append(int(m.group(1)))
-        if margin_nums:
-            # Prefer bottom-most / last standalone margin number
-            printed_by_page.append((pnum, margin_nums[-1]))
+                    has_label = bool(m.group(1))
+                    val = int(m.group(2))
+                    if val >= 1 and (has_label or not (1900 <= val <= 2100)):
+                        standalone_nums.append(val)
+                else:
+                    inl = extract_inline_margin_page_number(txt)
+                    if inl is not None:
+                        inline_nums.append(inl)
+        if standalone_nums:
+            printed_by_page.append((pnum, standalone_nums[-1]))
+        elif inline_nums:
+            printed_by_page.append((pnum, inline_nums[-1]))
 
     resets: list[int] = []
     prev_printed: int | None = None
@@ -1019,6 +1565,11 @@ def extract_tier3_body_headings(
         local_modal = page_modal_size.get(pnum, modal_body_size)
         # Sort top-to-bottom within page
         indexed = sorted(enumerate(frags), key=lambda pair: (round(pair[1]["y0"], 1), round(pair[1]["x0"], 1)))
+        non_chrome_horiz = [
+            (fi, fr)
+            for fi, fr in indexed
+            if (pnum, fi) not in chrome_positions and abs(fr["dir"][1]) <= 0.05
+        ]
         for f_idx, frag in indexed:
             if (pnum, f_idx) in chrome_positions:
                 continue
@@ -1040,6 +1591,21 @@ def extract_tier3_body_headings(
             size_ratio = round(fsize / local_modal, 3) if local_modal > 0 else 1.0
             delta = fsize - local_modal
 
+            # Same-baseline multi-column table peer count & em-based vertical whitespace (FR-011)
+            peer_count = sum(
+                1
+                for oi, ofr in non_chrome_horiz
+                if oi != f_idx
+                and abs(ofr["y0"] - frag["y0"]) <= 3.0
+                and max(frag["x0"] - ofr["x1"], ofr["x0"] - frag["x1"]) >= 18.0
+            )
+            if peer_count >= 2 and pattern is None and size_ratio < 1.45:
+                continue
+
+            prev_ys = [ofr["y1"] for oi, ofr in non_chrome_horiz if oi != f_idx and ofr["y1"] <= frag["y0"] + 1.0]
+            prev_y1 = max(prev_ys) if prev_ys else 0.0
+            before_em = (frag["y0"] - prev_y1) / max(1.0, fsize) if prev_y1 > 0.0 else 2.0
+
             is_sentence_prose = (
                 text.endswith((".", "!", "?"))
                 or len(text) > 75
@@ -1059,7 +1625,11 @@ def extract_tier3_body_headings(
                 is_bold
                 and fsize >= local_modal - 0.1
                 and len(text) <= 120
-                and (pattern is not None or fsize >= local_modal + 0.4)
+                and (
+                    pattern is not None
+                    or fsize >= local_modal + 0.4
+                    or (peer_count == 0 and before_em >= 0.45 and not is_sentence_prose and len(text) <= 80)
+                )
             )
             if not (is_larger or is_bold_heading):
                 continue
@@ -1068,17 +1638,38 @@ def extract_tier3_body_headings(
             if text.endswith((",", ";")):
                 continue
 
-            raw_candidates.append(
-                {
-                    "page": pnum,
-                    "y0": round(frag["y0"], 2),
-                    "text": text,
-                    "font_size": round(fsize, 1),
-                    "is_bold": is_bold,
-                    "size_ratio": size_ratio,
-                    "pattern_hint": pattern,
-                }
-            )
+            cand_obj = {
+                "page": pnum,
+                "y0": round(frag["y0"], 2),
+                "y1": round(frag["y1"], 2),
+                "text": text,
+                "font_size": round(fsize, 1),
+                "is_bold": is_bold,
+                "size_ratio": size_ratio,
+                "pattern_hint": pattern,
+                "_joined_2line": False,
+            }
+
+            # Join compatible 2-line wrapped body headings on the same page (FR-011)
+            if raw_candidates:
+                prev_c = raw_candidates[-1]
+                dy_gap = cand_obj["y0"] - prev_c["y1"]
+                if (
+                    prev_c["page"] == cand_obj["page"]
+                    and not prev_c["_joined_2line"]
+                    and -2.0 <= dy_gap <= 1.2 * prev_c["font_size"]
+                    and abs(prev_c["font_size"] - cand_obj["font_size"]) <= 0.5
+                    and prev_c["is_bold"] == cand_obj["is_bold"]
+                    and cand_obj["pattern_hint"] is None
+                    and not prev_c["text"].endswith((".", "!", "?"))
+                    and len(prev_c["text"]) + 1 + len(cand_obj["text"]) <= 180
+                ):
+                    prev_c["text"] = clean_title(f"{prev_c['text']} {cand_obj['text']}")
+                    prev_c["y1"] = cand_obj["y1"]
+                    prev_c["_joined_2line"] = True
+                    continue
+
+            raw_candidates.append(cand_obj)
 
     # Cluster styles by (font_size, is_bold) descending by prominence
     cluster_counts: Counter[tuple[float, bool]] = Counter(
@@ -1195,6 +1786,7 @@ def build_probe_manifest(
     existing_toc = audit_existing_toc(doc)
     text_health = assess_text_layer_health(doc)
     page_labels = get_page_labels_safe(doc)
+    page_sizes = summarize_page_sizes(doc)
 
     classification = text_health["classification"]
     toc_links_tier1: dict[str, Any] = {
@@ -1241,6 +1833,7 @@ def build_probe_manifest(
             "existing_toc": existing_toc,
             "text_health": text_health,
             "page_labels": page_labels,
+            "page_sizes": page_sizes,
             "toc_links_tier1": toc_links_tier1,
             "printed_toc_tier2": printed_toc_tier2,
             "body_headings_tier3": body_headings_tier3,
@@ -1347,6 +1940,7 @@ def build_probe_manifest(
         "existing_toc": existing_toc,
         "text_health": text_health,
         "page_labels": page_labels,
+        "page_sizes": page_sizes,
         "toc_links_tier1": toc_links_tier1,
         "printed_toc_tier2": printed_toc_tier2,
         "body_headings_tier3": body_headings_tier3,

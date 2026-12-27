@@ -21,18 +21,26 @@ Sổ tay xử lý các tình huống biên khó trong thực tế tài liệu PD
   - Nhiều tài liệu Việt Nam trộn lẫn font `TCVN3` (`.VnTime`, `.VnArial`, `.VnTimeH`, `.VnAvantH`) hoặc `VNI-Windows` (`VNI-Times`, `VNI-Helve`, `VNI-Aptima`) chung trang với font Unicode (`Times New Roman`, `Arial`).
   - **Nguyên tắc**: Chỉ giải mã các `span` có tên font khớp `TCVN3` hoặc `VNI-Windows`; giữ nguyên 100% các `span` Unicode đứng cạnh, rồi chuẩn hóa toàn chuỗi về **Unicode NFC**.
   - Lưu ý chữ hoa `.Vn*H` (ví dụ `.VnTimeH`, `.VnArialH`): font in hoa toàn bộ của TCVN3, sau khi giải mã cần chuyển hoa đúng dấu tiếng Việt.
-- **Lớp chữ OCR ẩn hỏng (`hybrid_fake_ocr`)**:
+- **Lớp chữ OCR ẩn hỏng (`hybrid_fake_ocr`) & Phông `/Identity-H` thiếu `/ToUnicode`**:
   - Khi trang có ảnh nền phủ `>= 85%` diện tích trang kèm tỷ lệ ký tự thay thế `\ufffd`, vùng PUA (`U+E000..U+F8FF`), hoặc tỷ lệ từ vỡ dấu tiếng Việt cao (`mojibake_ratio >= 0.15`), hệ thống phân loại `hybrid_fake_ocr`.
-  - **Hành động**: KHÔNG tin tưởng lớp chữ hỏng để ghi vào bookmark; chuyển sang kết xuất ảnh đơn trang **`180–200 DPI`** (`render-pages --mode single --dpi 180`) cho AI Vision đọc Mục lục trực quan (hoặc đề xuất nhánh OCR cục bộ tùy chọn nếu `> 30` trang không có Mục lục).
+  - Khi tài liệu chứa phông `/Identity-H` hoặc `/Identity-V` bị thiếu bảng ánh xạ `/ToUnicode` (`missing_tounicode_font_count > 0`) đi kèm tỷ lệ ký tự hệ chữ ngoại lai `exotic_script_ratio > 0.15` (dù không xuất hiện `\ufffd`), hệ thống cũng tự động phân loại `hybrid_fake_ocr`: lớp chữ trích xuất ra ký tự ngoại lai nhưng bố cục số trang vẫn có thể đọc trực quan trên ảnh.
+  - **Hành động**: KHÔNG tin tưởng lớp chữ hỏng để ghi vào bookmark; luôn đọc tiêu đề trực quan trên ảnh đơn trang nền đục **`>= 180 DPI`** (`render-pages --mode single --dpi 180`, kết hợp `--crop left,top,width,height` cho Mục lục chữ nhỏ nhiều cột) hoặc đề xuất nhánh OCR cục bộ tùy chọn nếu `> 30` trang không có Mục lục.
+- **Đọc Mục lục trực quan & Kiểm chứng trang mở đầu chương (`13/15`, `18/19`, `3/8` & `N-1` preview anti-match)**:
+  - **Chữ số dễ nhìn nhầm khi đọc ảnh**: Kiểm tra kỹ các cặp chữ số dễ nhầm trên bản scan mờ (`13/15`, `18/19`, `3/8`) bằng `render-pages --mode single --dpi 180 --crop ...` phóng to đúng cột số trang khi phát hiện sai lệch điểm neo.
+  - **Tránh khớp dòng xem trước trang liền trước (`N-1` preview anti-match)**: Khi đối chiếu trang mở đầu chương, luôn xác nhận **dòng tiêu đề mở đầu thực sự** của chương chứ không khớp nhầm đoạn giới thiệu nhắc tên chương ở cuối trang `N-1` hoặc dòng chú thích tác giả trong ngoặc đơn `(Author, 2020)`.
 
 ---
 
-## 3. Bảo vệ Chữ ký số 3 Lớp (`/Sig`), Mật khẩu & Quyền Chỉnh sửa
+## 3. Bảo vệ Chữ ký số Đa lớp (7 Vector `/Sig`), Mật khẩu & Quyền Chỉnh sửa
 
-- **Phát hiện chữ ký số 3 lớp** (không dùng `Document.is_signed` vì không tồn tại trong PyMuPDF):
+- **Phát hiện chữ ký số 7 vector** (không dùng `Document.is_signed` vì không tồn tại trong PyMuPDF):
   1. `doc.get_sigflags() > 0`
   2. Quét widget từng trang: `widget.field_type == pymupdf.PDF_WIDGET_TYPE_SIGNATURE` hoặc `getattr(widget, "is_signed", False)`
   3. Quét bảng xref: `doc.xref_get_key(xref, "Type")[1] == "/Sig"` hoặc `doc.xref_get_key(xref, "FT")[1] == "/Sig"`
+  4. Từ điển quyền hạn cấp catalog `/Perms` chứa `/DocMDP`, `/UR3` hoặc `/UR` (`has_perms_lock`)
+  5. Dấu thời gian chứng thực `/Type /DocTimeStamp` hoặc `/SubFilter /ETSI.RFC3161` (`doctimestamp_count`)
+  6. Từ điển chứa đồng thời `/ByteRange` và `/Contents` (`byterange_sig_count`)
+  7. Duyệt đệ quy chống vòng lặp cây `/AcroForm` -> `/Fields` -> `/Kids` phát hiện `/FT /Sig` kế thừa (`inherited_acroform_sig_count`)
 - **Quy tắc hành xử**:
   - Thiếu `--allow-signed` → trả **Exit Code `4`** (`SIGNATURE_CONSENT_REQUIRED`), không tạo tệp đích.
   - Kết hợp `--in-place` trên tệp có chữ ký số → **CẤM TUYỆT ĐỐI** (luôn trả Exit Code `4`, kể cả khi có `--allow-signed`).

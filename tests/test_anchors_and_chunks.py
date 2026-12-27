@@ -820,8 +820,9 @@ class TestTier4ScannedTriageAndMockedOcrWorker:
         assert worker_script.exists()
         src_text = worker_script.read_text(encoding="utf-8")
         assert "# /// script" in src_text
-        assert ">=3.11,<3.13" in src_text
-        assert "rapidocr-onnxruntime" in src_text
+        assert ">=3.11" in src_text
+        assert "rapidocr>=3.0" in src_text
+        assert "rapidocr_onnxruntime" in src_text
         assert "import pymupdf" in src_text
         assert "import fitz" not in src_text
 
@@ -896,4 +897,255 @@ class TestTier4ScannedTriageAndMockedOcrWorker:
         assert outline["chunked"] is True
         assert outline["one_shot_eligible"] is False
         assert len(outline["entries"]) >= 3
+
+
+class TestV110MultiSignalAnchorsAndDenseLeaderlessToc:
+    """T019 (US3 / FR-009, FR-010)."""
+
+    def test_multi_signal_anchor_scoring_page_labels_wraps_penalties_and_drift_warning(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        # 20-page academic PDF with:
+        # - Physical 1..3: front matter (page 2 is a DENSE LEADERLESS ToC matching >=3 anchor titles!)
+        # - Physical 4..20: printed 1..17 (offset +3), WITH /PageLabels set cleanly
+        # - Page 4 (printed 1): Chapter 1 as a 2-line wrapped display heading
+        # - Page 6 (printed 3): Attribution citation "(Nguyễn Văn A, 2020)" mentioning Chapter 2 title + table row
+        # - Page 8 (printed 5): Real Chapter 2 display heading
+        # - Page 13 (printed 10): Real Chapter 3 display heading (ToC claims printed 7 -> drift +3 > 1 -> warning!)
+        # - Page 18 (printed 15): Real Chapter 4 display heading
+        pdf_path = tmp_path / "multisignal_academic.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 21):
+            pg = doc.new_page(width=595, height=842)
+            # Repeated running header on pages 5..19 mentioning Chapter 1 (chrome penalty!)
+            if 5 <= p <= 19:
+                _insert_vn_text(pg, (72, 42), "Chương 1: Kiến trúc Phân tán Đa tầng trong Hệ thống", fontsize=10)
+            for row in range(5):
+                _insert_vn_text(
+                    pg,
+                    (72, 260 + row * 22),
+                    f"Nội dung văn bản thân bài chuẩn 11pt trên trang vật lý {p} dòng {row + 1}.",
+                    fontsize=11,
+                )
+
+        # Page 2: Dense leaderless ToC (NO "MỤC LỤC" header, NO dot leaders, just 4 matching anchor lines!)
+        p2 = doc[1]
+        _insert_vn_text(p2, (72, 100), "Chương 1: Kiến trúc Phân tán Đa tầng trong Hệ thống  1", fontsize=11)
+        _insert_vn_text(p2, (72, 125), "Chương 2: Phương pháp Đánh giá Hiệu năng  5", fontsize=11)
+        _insert_vn_text(p2, (72, 150), "Chương 3: Thực nghiệm và Phân tích  7", fontsize=11)
+        _insert_vn_text(p2, (72, 175), "Chương 4: Kết luận và Hướng phát triển  15", fontsize=11)
+
+        # Page 4 (printed 1): 2-line wrapped Chapter 1 display heading (17pt bold)
+        _insert_vn_text(doc[3], (72, 110), "Chương 1: Kiến trúc Phân tán Đa tầng", fontsize=17, bold=True)
+        _insert_vn_text(doc[3], (72, 130), "trong Hệ thống", fontsize=17, bold=True)
+
+        # Page 6 (printed 3): Decoy parenthetical attribution + table mention of Chapter 2 at 11pt
+        _insert_vn_text(doc[5], (72, 120), "Chương 2: Phương pháp Đánh giá Hiệu năng (Nguyễn Văn A, 2020)", fontsize=11)
+        # Page 8 (printed 5): Real Chapter 2 display heading (17pt bold)
+        _insert_vn_text(doc[7], (72, 110), "Chương 2: Phương pháp Đánh giá Hiệu năng", fontsize=17, bold=True)
+
+        # Page 13 (printed 10): Real Chapter 3 display heading (misprinted in ToC as 7 -> drift +3)
+        _insert_vn_text(doc[12], (72, 110), "Chương 3: Thực nghiệm và Phân tích", fontsize=17, bold=True)
+
+        # Page 18 (printed 15): Real Chapter 4 display heading
+        _insert_vn_text(doc[17], (72, 110), "Chương 4: Kết luận và Hướng phát triển", fontsize=17, bold=True)
+
+        # Set viewer /PageLabels: physical 1..3 -> Roman i..iii; physical 4..20 -> Arabic 1..17
+        doc.set_page_labels(
+            [
+                {"startpage": 0, "prefix": "", "style": "r", "firstpagenum": 1},
+                {"startpage": 3, "prefix": "", "style": "D", "firstpagenum": 1},
+            ]
+        )
+        doc.save(str(pdf_path))
+        doc.close()
+
+        anchors_file = tmp_path / "anchors_multi.json"
+        calib_file = tmp_path / "calib_multi.json"
+        anchors_file.write_text(
+            json.dumps(
+                [
+                    {"title": "Chương 1: Kiến trúc Phân tán Đa tầng trong Hệ thống", "printed_page": "1", "expected_level": 1},
+                    {"title": "Chương 2: Phương pháp Đánh giá Hiệu năng", "printed_page": "5", "expected_level": 1},
+                    {"title": "Chương 3: Thực nghiệm và Phân tích", "printed_page": "7", "expected_level": 1},
+                    {"title": "Chương 4: Kết luận và Hướng phát triển", "printed_page": "15", "expected_level": 1},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        proc = _run_cli(
+            "verify-anchors",
+            "--pdf",
+            str(pdf_path),
+            "--anchors",
+            str(anchors_file),
+            "--out",
+            str(calib_file),
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        calib = json.loads(calib_file.read_text(encoding="utf-8"))
+        results = calib["anchor_results"]
+        assert len(results) == 4
+
+        # Dense leaderless ToC on page 2 MUST NOT be matched for any anchor!
+        assert all(r["matched_page"] != 2 for r in results)
+
+        # Ch 1 matched page 4 (2-line wrap joined, beat running header on p.5..19), corroborated by /PageLabels!
+        assert results[0]["matched_page"] == 4
+        assert results[0]["page_label_corroborated"] is True
+        assert results[0]["warning"] is None
+
+        # Ch 2 matched page 8 (display heading + /PageLabels beat decoy attribution on p.6)!
+        assert results[1]["matched_page"] == 8
+        assert results[1]["page_label_corroborated"] is True
+        assert results[1]["warning"] is None
+
+        # Ch 3 matched page 13 (predicted 7+3=10, drift +3 > 1 -> per-entry warning populated!)
+        assert results[2]["matched_page"] == 13
+        assert results[2]["drift"] == 3
+        assert results[2]["warning"] is not None and "+3" in results[2]["warning"]
+
+        # Ch 4 matched page 18 (constant segment offset == 3 preserved around isolated outlier!)
+        assert results[3]["matched_page"] == 18
+        assert results[3]["page_label_corroborated"] is True
+        assert results[3]["warning"] is None
+
+        const_segs = [s for s in calib["segments"] if s["mode"] == "constant"]
+        assert len(const_segs) == 1
+        assert const_segs[0]["offset"] == 3
+
+
+class TestV110OcrChunkWorkerUpgrades:
+    """T023 (US4 / FR-012, FR-013)."""
+
+    def test_ocr_worker_cli_defaults_latin_threads_and_bounds(self) -> None:
+        import ocr_chunk_worker
+
+        parser = ocr_chunk_worker.build_parser()
+        args = parser.parse_args(["--pdf", "dummy.pdf", "--pages", "1-10", "--out", "out.json"])
+        assert args.ocr_lang == "latin"
+        assert 1 <= args.max_threads <= 16
+        assert args.checkpoint_interval == 10
+
+        args_en = parser.parse_args(
+            ["--pdf", "dummy.pdf", "--pages", "1-10", "--out", "out.json", "--ocr-lang", "en", "--max-threads", "2", "--checkpoint-interval", "5"]
+        )
+        assert args_en.ocr_lang == "en"
+        assert args_en.max_threads == 2
+        assert args_en.checkpoint_interval == 5
+
+    def test_ocr_worker_small_page_native_dpi_opaque_checkpoint_resume_180_retry_and_header_resets(
+        self, tmp_path: Path
+    ) -> None:
+        import ocr_chunk_worker
+
+        # Build a 25-page small-dimension scanned PDF (width=360pt < 480, height=520pt < 650)
+        # with high-resolution (250 DPI equivalent -> 1250x1805 px) embedded images.
+        # Keep image compact (solid white PNG compressed tiny) so generation is <0.3s!
+        big_pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 1250, 1805), False)
+        big_pix.set_rect(big_pix.irect, (255, 255, 255))
+        high_res_png = big_pix.tobytes("png")
+
+        scan_pdf = tmp_path / "small_highres_25p_scan.pdf"
+        doc = pymupdf.open()
+        for _ in range(25):
+            pg = doc.new_page(width=360, height=520)
+            pg.insert_image(pg.rect, stream=high_res_png, keep_proportion=False)
+        doc.save(str(scan_pdf))
+        doc.close()
+
+        cache_dir = tmp_path / "ocr_cache"
+        out_file = tmp_path / "ocr_resumed_chunk.json"
+
+        # Phase 1: Simulate interruption after page 12 (checkpoint flushed at page 10!)
+        run1_pages: list[int] = []
+        observed_widths: list[int] = []
+        observed_alphas: list[int] = []
+
+        def ocr_interrupt_at_13(img_bytes: bytes, band: str, page_num: int):
+            if band == "top":
+                run1_pages.append(page_num)
+                pix = pymupdf.Pixmap(img_bytes)
+                observed_widths.append(pix.width)
+                observed_alphas.append(pix.alpha)
+                if page_num == 13:
+                    raise RuntimeError("Simulated mid-chunk crash on page 13")
+                if page_num == 1:
+                    return [("1 | Hồ sơ phần 1", 14.0, 12.0, 0.92), ("Chương 1: Mở đầu Quét", 32.0, 60.0, 0.94)]
+                return [(f"{page_num} | Hồ sơ phần 1", 14.0, 12.0, 0.92), ("Nội dung thân bài quét", 14.0, 110.0, 0.90)]
+            return []
+
+        with pytest.raises(RuntimeError, match="Simulated mid-chunk crash"):
+            ocr_chunk_worker.run_ocr_chunk(
+                pdf_path=scan_pdf,
+                pages_spec="1-25",
+                out_path=out_file,
+                dpi=150,
+                ocr_lang="latin",
+                max_threads=2,
+                checkpoint_interval=10,
+                cache_dir=cache_dir,
+                ocr_fn=ocr_interrupt_at_13,
+            )
+
+        # Verify opaque RGB (alpha == 0) and small-page native_dpi upscaling (360pt * 250 / 72 ~= 1250px > 750px at 150 DPI)
+        assert all(a == 0 for a in observed_alphas)
+        assert max(observed_widths) >= 1000, f"Expected native_dpi upscaling >1000px, got {observed_widths[:3]}"
+
+        # Verify .partial.json checkpoint was flushed at page 10
+        partial_files = list(cache_dir.glob("*.partial.json"))
+        assert len(partial_files) == 1
+        partial_data = json.loads(partial_files[0].read_text(encoding="utf-8"))
+        assert sorted(int(k) for k in partial_data["completed_pages"].keys()) == list(range(1, 11))
+
+        # Phase 2: Resume run -> MUST skip pages 1..10, run pages 11..25,
+        # trigger 180-degree retry on page 15 (low upright conf 0.42 -> rotated conf 0.91),
+        # and detect running-header inline page reset back to 1 on page 16!
+        run2_top_pages: list[int] = []
+        rot180_called_pages: list[int] = []
+
+        def ocr_resume_fn(img_bytes: bytes, band: str, page_num: int):
+            if band == "top":
+                run2_top_pages.append(page_num)
+                if page_num == 15:
+                    # Upside-down page yields low upright confidence (< 0.65)
+                    return [("gibberish upside down", 14.0, 60.0, 0.42)]
+                if page_num >= 16:
+                    # Running-header inline reset back to printed page 1 at physical page 16!
+                    local_pr = page_num - 15
+                    if page_num == 16:
+                        return [(f"Phần 2 — {local_pr}", 14.0, 12.0, 0.93), ("Chương 2: Phần Ghép Mới", 34.0, 62.0, 0.95)]
+                    return [(f"Phần 2 — {local_pr}", 14.0, 12.0, 0.93), ("Nội dung phần 2", 14.0, 110.0, 0.90)]
+                return [(f"{page_num} | Hồ sơ phần 1", 14.0, 12.0, 0.92), ("Nội dung phần 1", 14.0, 110.0, 0.90)]
+            if band == "top_180":
+                rot180_called_pages.append(page_num)
+                return [("15 | Hồ sơ phần 1", 14.0, 12.0, 0.90), ("1.2 Mục bị quét ngược chiều", 28.0, 60.0, 0.91)]
+            return []
+
+        resumed_chunk = ocr_chunk_worker.run_ocr_chunk(
+            pdf_path=scan_pdf,
+            pages_spec="1-25",
+            out_path=out_file,
+            dpi=150,
+            ocr_lang="latin",
+            max_threads=2,
+            checkpoint_interval=10,
+            cache_dir=cache_dir,
+            ocr_fn=ocr_resume_fn,
+        )
+
+        # Pages 1..10 were NOT re-processed!
+        assert run2_top_pages == list(range(11, 26))
+        # Page 15 triggered 180-degree retry and was recorded in rotated_180_pages
+        assert rot180_called_pages == [15]
+        assert resumed_chunk["rotated_180_pages"] == [15]
+        assert any("1.2 Mục bị quét ngược chiều" == c["title"] and c["page"] == 15 for c in resumed_chunk["candidates"])
+        # Running-header inline page reset at physical page 16 detected!
+        assert 16 in resumed_chunk["detected_page_resets"]
+        # Partial checkpoint removed after final chunk cache committed
+        assert list(cache_dir.glob("*.partial.json")) == []
+        assert out_file.is_file()
 

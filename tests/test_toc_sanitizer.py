@@ -279,3 +279,147 @@ class TestLegalAdaptiveBudgetAndMaxDepth:
         assert [e["level"] for e in cleaned] == [1, 2, 2]
         assert stats["dropped_depth"] == 3
 
+
+class TestHierarchyOrderingWarningsV110:
+    def test_child_before_parent_emits_non_blocking_warning(self) -> None:
+        entries = [
+            {"level": 1, "title": "Chương 1: Tổng quan", "page": 10},
+            {"level": 2, "title": "1.1 Mục con trước trang cha", "page": 8},
+            {"level": 2, "title": "1.2 Mục con hợp lệ", "page": 12},
+        ]
+        cleaned, stats = sanitize_entries(entries, page_count=30)
+        # Non-blocking: all 3 entries are retained
+        assert len(cleaned) == 3
+        assert [e["page"] for e in cleaned] == [10, 8, 12]
+        h_warns = stats["hierarchy_warnings"]
+        assert len(h_warns) >= 1
+        assert any("1.1 Mục con trước trang cha" in w and "8" in w and "10" in w for w in h_warns)
+        assert cleaned[1].get("warning") is not None
+        assert cleaned[0].get("warning") is None
+
+    def test_backward_sibling_emits_non_blocking_warning(self) -> None:
+        entries = [
+            {"level": 1, "title": "Chương 1", "page": 5},
+            {"level": 2, "title": "1.1 Phần đầu", "page": 8},
+            {"level": 2, "title": "1.2 Phần lùi trang", "page": 6},
+            {"level": 1, "title": "Chương 2", "page": 4},
+        ]
+        cleaned, stats = sanitize_entries(entries, page_count=30)
+        assert len(cleaned) == 4
+        h_warns = stats["hierarchy_warnings"]
+        assert any("1.2 Phần lùi trang" in w for w in h_warns)
+        assert any("Chương 2" in w for w in h_warns)
+        assert cleaned[2].get("warning") is not None
+        assert cleaned[3].get("warning") is not None
+
+    def test_monotonic_tree_emits_zero_hierarchy_warnings(self) -> None:
+        entries = [
+            {"level": 1, "title": "Chương 1", "page": 1},
+            {"level": 2, "title": "1.1 Mục A", "page": 1},
+            {"level": 2, "title": "1.2 Mục B", "page": 3},
+            {"level": 1, "title": "Chương 2", "page": 5},
+            {"level": 2, "title": "2.1 Mục C", "page": 5},
+        ]
+        cleaned, stats = sanitize_entries(entries, page_count=20)
+        assert len(cleaned) == 5
+        assert stats["hierarchy_warnings"] == []
+        assert all(not e.get("warning") for e in cleaned)
+
+    def test_empty_input_includes_empty_hierarchy_warnings(self) -> None:
+        cleaned, stats = sanitize_entries([], page_count=10)
+        assert cleaned == []
+        assert stats["hierarchy_warnings"] == []
+
+
+class TestValidateVerificationReceiptV110:
+    def _base_receipt(self) -> dict:
+        return {
+            "status": "PASS",
+            "source_pdf": r"C:\docs\book.pdf",
+            "output_pdf": r"C:\docs\book_bookmarked.pdf",
+            "backup_pdf": None,
+            "source_untouched": True,
+            "page_count_before": 20,
+            "page_count_after": 20,
+            "expected_bookmark_count": 30,
+            "actual_bookmark_count": 30,
+            "max_depth": 2,
+            "sanitizer_adjustments": 0,
+            "page_mode_applied": "UseOutlines",
+            "nfc_clean": True,
+            "bounds_valid": True,
+            "zoom_inherit_valid": True,
+            "content_integrity_valid": True,
+            "integrity_status": "RECOMPRESSED",
+            "collapse_level_applied": 1,
+            "hierarchy_warnings": [],
+            "warnings": [],
+        }
+
+    def test_valid_v110_receipt_passes(self) -> None:
+        from _toc_sanitizer import validate_verification_receipt
+
+        rcpt = self._base_receipt()
+        assert validate_verification_receipt(rcpt) == []
+
+        # Optional collapse_level_applied=None and omitted optional keys remain valid
+        rcpt_null_collapse = dict(rcpt, collapse_level_applied=None, integrity_status="IDENTICAL")
+        assert validate_verification_receipt(rcpt_null_collapse) == []
+
+        rcpt_minimal = {
+            k: v
+            for k, v in rcpt.items()
+            if k not in ("backup_pdf", "sanitizer_adjustments", "collapse_level_applied", "hierarchy_warnings", "warnings")
+        }
+        assert validate_verification_receipt(rcpt_minimal) == []
+
+    def test_valid_fail_content_diff_receipt_passes_schema(self) -> None:
+        from _toc_sanitizer import validate_verification_receipt
+
+        rcpt = self._base_receipt()
+        rcpt["status"] = "FAIL"
+        rcpt["content_integrity_valid"] = False
+        rcpt["integrity_status"] = "CONTENT_DIFF"
+        rcpt["warnings"] = ["Phát hiện sai khác luồng nội dung trang."]
+        assert validate_verification_receipt(rcpt) == []
+
+    def test_rejects_missing_required_extra_keys_and_bad_values(self) -> None:
+        from _toc_sanitizer import validate_verification_receipt
+
+        # Missing required fields
+        missing_integrity = self._base_receipt()
+        del missing_integrity["content_integrity_valid"]
+        del missing_integrity["integrity_status"]
+        errs = validate_verification_receipt(missing_integrity)
+        assert any("content_integrity_valid" in e for e in errs)
+        assert any("integrity_status" in e for e in errs)
+
+        # Extra unexpected key (additionalProperties: false)
+        extra = dict(self._base_receipt(), bogus_field=123)
+        errs_extra = validate_verification_receipt(extra)
+        assert any("bogus_field" in e for e in errs_extra)
+
+        # Invalid integrity_status enum
+        bad_enum = dict(self._base_receipt(), integrity_status="UNKNOWN")
+        assert any("integrity_status" in e for e in validate_verification_receipt(bad_enum))
+
+        # Invalid collapse_level_applied out of 0..10 range or bool
+        bad_col_hi = dict(self._base_receipt(), collapse_level_applied=11)
+        assert any("collapse_level_applied" in e for e in validate_verification_receipt(bad_col_hi))
+        bad_col_neg = dict(self._base_receipt(), collapse_level_applied=-1)
+        assert any("collapse_level_applied" in e for e in validate_verification_receipt(bad_col_neg))
+        bad_col_bool = dict(self._base_receipt(), collapse_level_applied=True)
+        assert any("collapse_level_applied" in e for e in validate_verification_receipt(bad_col_bool))
+
+        # Invalid hierarchy_warnings explicit null or non-string items
+        bad_hw_null = dict(self._base_receipt(), hierarchy_warnings=None)
+        assert any("hierarchy_warnings" in e for e in validate_verification_receipt(bad_hw_null))
+        bad_hw_elem = dict(self._base_receipt(), hierarchy_warnings=[123])
+        assert any("hierarchy_warnings" in e for e in validate_verification_receipt(bad_hw_elem))
+
+        # PASS receipt contradicting CONTENT_DIFF or zoom_inherit_valid=False
+        bad_pass = dict(self._base_receipt(), status="PASS", content_integrity_valid=False, integrity_status="CONTENT_DIFF")
+        assert validate_verification_receipt(bad_pass) != []
+        bad_zoom = dict(self._base_receipt(), status="PASS", zoom_inherit_valid=False)
+        assert validate_verification_receipt(bad_zoom) != []
+

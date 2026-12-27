@@ -57,14 +57,14 @@ jobs:
           print("HYGIENE_OK")
           PY
 
-      - name: Run cross-platform pytest suite (102 core tests)
+      - name: Run cross-platform pytest suite (Core Suite)
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           python -B -m pytest -o "cache_dir=/tmp/vpdf-pytest-cache" tests/ --ignore=tests/test_install_ps1.py -v
 
   windows-full-suite-and-skill-package:
-    name: Windows Python 3.12 (Full 110 Tests + .skill Package Smoke)
+    name: Windows Python 3.12 (Full Suite + 13-File .skill Package Smoke)
     runs-on: windows-latest
     defaults:
       run:
@@ -84,7 +84,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "pymupdf>=1.24" "pytest>=8.0" "pypdf>=4.0"
 
-      - name: Run full 110-test suite including install.ps1 integration
+      - name: Run full synthetic pytest suite including install.ps1 integration
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTHONUTF8: "1"
@@ -121,6 +121,7 @@ jobs:
               "references/outline-schema.json",
               "references/vietnamese-patterns.md",
               "references/pdf-edge-cases.md",
+              "agents/openai.yaml",
           ]
           with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
               for rel in runtime_files:
@@ -132,8 +133,8 @@ jobs:
               bad = zf.testzip()
               assert bad is None, f"Corrupt zip member: {bad}"
               names = zf.namelist()
-              assert len(names) == 12, f"Expected 12 entries, got {len(names)}"
-          print("SKILL_PACKAGE_OK:", out_path, "entries=12")
+              assert len(names) == 13, f"Expected 13 entries, got {len(names)}"
+          print("SKILL_PACKAGE_OK:", out_path, "entries=13")
           '@
           $py | python -B -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

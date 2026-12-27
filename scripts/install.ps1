@@ -20,7 +20,8 @@ $SourceRoot = [System.IO.Path]::GetDirectoryName($ScriptDir)
 $RequiredSourceFiles = @(
     (Join-Path -Path $SourceRoot -ChildPath 'SKILL.md'),
     (Join-Path -Path $SourceRoot -ChildPath 'scripts\vpdf_bookmark.py'),
-    (Join-Path -Path $SourceRoot -ChildPath 'references\outline-schema.json')
+    (Join-Path -Path $SourceRoot -ChildPath 'references\outline-schema.json'),
+    (Join-Path -Path $SourceRoot -ChildPath 'agents\openai.yaml')
 )
 
 foreach ($req in $RequiredSourceFiles) {
@@ -43,8 +44,10 @@ if ($Clean -and (Test-Path -LiteralPath $TargetDir)) {
 [void][System.IO.Directory]::CreateDirectory($TargetDir)
 $TargetScriptsDir = Join-Path -Path $TargetDir -ChildPath 'scripts'
 $TargetRefsDir = Join-Path -Path $TargetDir -ChildPath 'references'
+$TargetAgentsDir = Join-Path -Path $TargetDir -ChildPath 'agents'
 [void][System.IO.Directory]::CreateDirectory($TargetScriptsDir)
 [void][System.IO.Directory]::CreateDirectory($TargetRefsDir)
+[void][System.IO.Directory]::CreateDirectory($TargetAgentsDir)
 
 $FilesCopied = 0
 
@@ -76,11 +79,18 @@ foreach ($file in $RefFiles) {
     $FilesCopied++
 }
 
+# 4. Copy agents/openai.yaml (cross-agent skill metadata manifest)
+$SrcOpenAiYaml = Join-Path -Path $SourceRoot -ChildPath 'agents\openai.yaml'
+$DstOpenAiYaml = Join-Path -Path $TargetAgentsDir -ChildPath 'openai.yaml'
+Copy-Item -LiteralPath $SrcOpenAiYaml -Destination $DstOpenAiYaml -Force
+$FilesCopied++
+
 # Post-copy verification
 $VerifyTargets = @(
     (Join-Path -Path $TargetDir -ChildPath 'SKILL.md'),
     (Join-Path -Path $TargetDir -ChildPath 'scripts\vpdf_bookmark.py'),
-    (Join-Path -Path $TargetDir -ChildPath 'references\outline-schema.json')
+    (Join-Path -Path $TargetDir -ChildPath 'references\outline-schema.json'),
+    (Join-Path -Path $TargetDir -ChildPath 'agents\openai.yaml')
 )
 foreach ($vt in $VerifyTargets) {
     if (-not (Test-Path -LiteralPath $vt -PathType Leaf)) {

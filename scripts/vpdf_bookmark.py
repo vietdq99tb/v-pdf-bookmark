@@ -22,7 +22,41 @@ import time
 from pathlib import Path
 from typing import Any
 
-import pymupdf
+
+def configure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 (no BOM) safely on Windows."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+try:
+    import pymupdf
+except ModuleNotFoundError:
+    configure_utf8_stdio()
+    sys.stdout.write(
+        json.dumps(
+            {
+                "status": "ERROR",
+                "error_code": "INVALID_INPUT",
+                "exit_code": 2,
+                "message": "Thiếu thư viện lõi 'pymupdf' (cần pymupdf>=1.24).",
+                "details": {
+                    "missing_package": "pymupdf",
+                    "recovery_hint": "uv run --with pymupdf python scripts/vpdf_bookmark.py <subcommand> ...",
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    )
+    sys.stdout.flush()
+    raise SystemExit(2)
 
 # Ensure sibling helper modules under scripts/ are importable regardless of CWD
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -31,7 +65,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from _chunk_stitcher import stitch_chunks, verify_anchors
 from _pdf_probe import build_probe_manifest, render_pages
-from _pdf_writer import apply_outline_to_pdf
+from _pdf_writer import apply_outline_to_pdf, recalibrate_outline_pages
 
 # Standard CLI exit codes per contracts/cli-contract.md
 EXIT_OK = 0
@@ -46,17 +80,6 @@ MAX_RETAINED_SESSIONS = 20
 SESSION_TTL_SECONDS = 14 * 86400  # 1,209,600 seconds (14 days)
 CONCURRENT_JOB_GRACE_SECONDS = 3600  # 1 hour grace window for concurrent job_* dirs
 _SESSION_DIR_RE = re.compile(r"^[0-9a-f]{8}$")
-
-
-def configure_utf8_stdio() -> None:
-    """Reconfigure stdout/stderr to UTF-8 (no BOM) safely on Windows."""
-    for stream in (sys.stdout, sys.stderr):
-        reconf = getattr(stream, "reconfigure", None)
-        if callable(reconf):
-            try:
-                reconf(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
 
 
 def read_json_utf8(path: Path | str) -> Any:
@@ -426,6 +449,7 @@ def _handle_probe(args: argparse.Namespace) -> int:
             "existing_toc": {
                 "status": manifest["existing_toc"]["status"],
                 "count": manifest["existing_toc"]["count"],
+                "quality_flags": manifest["existing_toc"].get("quality_flags", []),
             },
             "text_health": {
                 "classification": manifest["text_health"]["classification"],
@@ -451,9 +475,10 @@ def _handle_render_pages(args: argparse.Namespace) -> int:
             args.out_dir,
             mode=args.mode,
             dpi=args.dpi,
+            crop=args.crop,
         )
     except ValueError as exc:
-        return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, f"Tham số --pages không hợp lệ: {exc}")
+        return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, f"Tham số render-pages không hợp lệ: {exc}")
     finally:
         doc.close()
 
@@ -583,6 +608,17 @@ def _handle_apply(args: argparse.Namespace) -> int:
         doc.close()
         return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, f"Lỗi đọc tệp outline.json: {exc}")
 
+    if args.recalibrate_offset is not None:
+        try:
+            outline_doc = recalibrate_outline_pages(
+                outline_doc,
+                args.recalibrate_offset,
+                doc.page_count,
+            )
+        except ValueError as exc:
+            doc.close()
+            return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, str(exc))
+
     src_sha = sha256_file(pdf_path)
     exit_code, payload = apply_outline_to_pdf(
         doc,
@@ -600,6 +636,8 @@ def _handle_apply(args: argparse.Namespace) -> int:
         allow_signed=args.allow_signed,
         allow_unlock_copy=args.allow_unlock_copy,
         password=pw,
+        collapse_level=args.collapse_level,
+        protected_paths=[Path(args.outline)],
     )
 
     if exit_code == EXIT_OK:
@@ -657,6 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--out-dir", required=True, help="Thư mục đầu ra cho ảnh PNG")
     p_render.add_argument("--mode", choices=["grid", "single"], default="single", help="Chế độ kết xuất")
     p_render.add_argument("--dpi", type=int, default=None, help="Độ phân giải DPI (mặc định 96 cho grid, 180 cho single)")
+    p_render.add_argument("--crop", default=None, help="Khung cắt tỷ lệ chuẩn hóa left,top,width,height trong [0,1]")
     p_render.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
 
     # 2.3 verify-anchors
@@ -692,6 +731,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--max-depth", type=int, default=None, help="Giới hạn độ sâu tối đa")
     p_apply.add_argument("--legal-budget", type=int, default=250, help="Ngân sách nút văn bản pháp luật (0 để tắt)")
     p_apply.add_argument("--no-open-panel", action="store_true", help="Không tự thiết lập /PageMode /UseOutlines")
+    p_apply.add_argument(
+        "--collapse-level",
+        default="auto",
+        help="Mức thu gọn nhánh con mặc định: 'auto' (mở hết khi <=25 mục hoặc 1 cấp; thu gọn cấp 2+ khi >25 mục & >=2 cấp) hoặc 0..10",
+    )
+    p_apply.add_argument(
+        "--recalibrate-offset",
+        default=None,
+        help="Dịch lại độ lệch trang theo phân đoạn trong 1 lượt từ printed_page (vd: '+2', 'arabic:+2,roman:-1', 'roman=@0,arabic=@4')",
+    )
     p_apply.add_argument("--allow-signed", action="store_true", help="Cho phép xuất bản sao từ tệp có chữ ký số (đã được người dùng đồng ý)")
     p_apply.add_argument("--allow-unlock-copy", action="store_true", help="Cho phép xuất bản sao từ tệp khóa quyền chỉnh sửa")
     p_apply.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
@@ -699,10 +748,68 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_VALUE_OPTS_ALLOWING_LEADING_DASH = frozenset({"--pages", "--crop", "--recalibrate-offset"})
+_KNOWN_CLI_FLAGS = frozenset(
+    {
+        "-h",
+        "--help",
+        "--pdf",
+        "--out",
+        "--pages",
+        "--chunk-size",
+        "--chunk-overlap",
+        "--max-candidates",
+        "--password-env",
+        "--out-dir",
+        "--mode",
+        "--dpi",
+        "--crop",
+        "--anchors",
+        "--window",
+        "--chunks",
+        "--source-pdf",
+        "--max-depth",
+        "--legal-budget",
+        "--outline",
+        "--if-exists",
+        "--in-place",
+        "--no-open-panel",
+        "--allow-signed",
+        "--allow-unlock-copy",
+        "--collapse-level",
+        "--recalibrate-offset",
+    }
+)
+
+
+def _normalize_negative_option_values(argv: list[str]) -> list[str]:
+    """Attach leading-dash values (e.g. '-2', '--1', '-0.1,0,0.5,0.5', '-3') to their option via '='
+    so argparse passes them to our structured Exit 2 JSON validators instead of raw stderr usage errors.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if (
+            tok in _VALUE_OPTS_ALLOWING_LEADING_DASH
+            and i + 1 < n
+            and argv[i + 1].startswith("-")
+            and argv[i + 1] not in _KNOWN_CLI_FLAGS
+        ):
+            out.append(f"{tok}={argv[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(_normalize_negative_option_values(raw_argv))
 
     if args.command == "probe":
         return _handle_probe(args)
