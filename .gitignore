@@ -1,0 +1,28 @@
+# Local Spec Kit, Agent & Graphify workspace directories (kept locally, excluded from public repo)
+.agents/
+.specify/
+specs/
+graphify-out/
+
+# Packaged skill archives (attached to GitHub Releases instead of git tree)
+*.skill
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Temporary & backup PDF outputs
+*.tmp
+*.tmp.*
+*.bak.pdf
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+.vscode/
+.idea/

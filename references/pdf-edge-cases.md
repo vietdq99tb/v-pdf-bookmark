@@ -1,0 +1,64 @@
+# PDF Edge-Case Playbook: V-PDF Bookmark
+
+Sổ tay xử lý các tình huống biên khó trong thực tế tài liệu PDF tiếng Việt và môi trường Windows.
+
+---
+
+## 1. Độ lệch Số trang (Page Offset Drift, Roman Front-Matter, 2-Up & Reset)
+
+| Tình huống | Triệu chứng | Cơ chế xử lý chuẩn |
+| :--- | :--- | :--- |
+| **Phần mở đầu số La Mã (`i..xx`)** | Trang in `1` nằm ở trang vật lý `15`; các mục mở đầu ghi `i, iii, v`. | `verify-anchors` tách phân đoạn `mode: "roman"` riêng với phân đoạn `mode: "constant"` cho thân bài Ả Rập. |
+| **Trang phụ bản / thiếu trang scan giữa sách** | Đầu sách `offset = +12`, từ Chương 5 trở đi đột ngột nhảy thành `+16`. | Phân bố `>= 3` mốc đầu–giữa–cuối (thêm mốc theo chặng trên sách dài). Nếu độ lệch đổi giữa chừng, chia thành nhiều `OffsetSegment` (`piecewise_reset`) và gắn `warning` nếu lệch bất thường để hạ xuống cổng Preview. |
+| **Sách scan 2 trang/khổ (2-up spread)** | Hai trang in liên tiếp (ví dụ `14` & `15`) nằm trên cùng 1 trang vật lý. | `verify-anchors` kiểm tra độ dốc `d(physical) / d(printed) ~= 0.5`, trả `mode: "spread_2up", scale: 0.5` và công thức ánh xạ tuyến tính theo nửa trang. |
+| **Hồ sơ ghép nhiều văn bản (Reset về trang 1)** | Một file PDF 150 trang ghép 3 báo cáo/phụ lục, mỗi phần đánh số lại từ `1`. | `probe --pages` phát hiện `detected_page_resets`; `stitch-chunks` nâng ranh giới tài liệu mới lên **Level 1** và áp dụng hiệu chuẩn từng đoạn (`piecewise_reset`), sau đó ghi **1 lần duy nhất** lên PDF gốc nguyên vẹn (tuyệt đối không cắt vật lý PDF). |
+
+---
+
+## 2. Font Tiếng Việt Cũ (`TCVN3` / `VNI-Windows`) & Lớp OCR Ẩn Hỏng (`hybrid_fake_ocr`)
+
+- **Giải mã theo từng `span` (`scripts/_vn_encoding.py`)**:
+  - Nhiều tài liệu Việt Nam trộn lẫn font `TCVN3` (`.VnTime`, `.VnArial`, `.VnTimeH`, `.VnAvantH`) hoặc `VNI-Windows` (`VNI-Times`, `VNI-Helve`, `VNI-Aptima`) chung trang với font Unicode (`Times New Roman`, `Arial`).
+  - **Nguyên tắc**: Chỉ giải mã các `span` có tên font khớp `TCVN3` hoặc `VNI-Windows`; giữ nguyên 100% các `span` Unicode đứng cạnh, rồi chuẩn hóa toàn chuỗi về **Unicode NFC**.
+  - Lưu ý chữ hoa `.Vn*H` (ví dụ `.VnTimeH`, `.VnArialH`): font in hoa toàn bộ của TCVN3, sau khi giải mã cần chuyển hoa đúng dấu tiếng Việt.
+- **Lớp chữ OCR ẩn hỏng (`hybrid_fake_ocr`)**:
+  - Khi trang có ảnh nền phủ `>= 85%` diện tích trang kèm tỷ lệ ký tự thay thế `\ufffd`, vùng PUA (`U+E000..U+F8FF`), hoặc tỷ lệ từ vỡ dấu tiếng Việt cao (`mojibake_ratio >= 0.15`), hệ thống phân loại `hybrid_fake_ocr`.
+  - **Hành động**: KHÔNG tin tưởng lớp chữ hỏng để ghi vào bookmark; chuyển sang kết xuất ảnh đơn trang **`180–200 DPI`** (`render-pages --mode single --dpi 180`) cho AI Vision đọc Mục lục trực quan (hoặc đề xuất nhánh OCR cục bộ tùy chọn nếu `> 30` trang không có Mục lục).
+
+---
+
+## 3. Bảo vệ Chữ ký số 3 Lớp (`/Sig`), Mật khẩu & Quyền Chỉnh sửa
+
+- **Phát hiện chữ ký số 3 lớp** (không dùng `Document.is_signed` vì không tồn tại trong PyMuPDF):
+  1. `doc.get_sigflags() > 0`
+  2. Quét widget từng trang: `widget.field_type == pymupdf.PDF_WIDGET_TYPE_SIGNATURE` hoặc `getattr(widget, "is_signed", False)`
+  3. Quét bảng xref: `doc.xref_get_key(xref, "Type")[1] == "/Sig"` hoặc `doc.xref_get_key(xref, "FT")[1] == "/Sig"`
+- **Quy tắc hành xử**:
+  - Thiếu `--allow-signed` → trả **Exit Code `4`** (`SIGNATURE_CONSENT_REQUIRED`), không tạo tệp đích.
+  - Kết hợp `--in-place` trên tệp có chữ ký số → **CẤM TUYỆT ĐỐI** (luôn trả Exit Code `4`, kể cả khi có `--allow-signed`).
+- **Mật khẩu & Quyền (`Exit Code 3`)**:
+  - Truyền mật khẩu qua biến môi trường tạm `--password-env VPDF_PASSWORD` (không truyền trên dòng lệnh, không in/log).
+  - Luôn kiểm tra `auth_ok = bool(doc.authenticate(pw))` — **không** kiểm tra lại `doc.needs_pass` vì thuộc tính này vẫn giữ `True` sau khi xác thực.
+  - Nếu `doc.is_encrypted` và `(doc.permissions & pymupdf.PDF_PERM_MODIFY) == 0`: yêu cầu xác nhận rõ từ người dùng và chỉ xuất bản sao khi có `--allow-unlock-copy`.
+
+---
+
+## 4. An toàn Trang Xoay (`90°/180°/270°`), `CropBox` & `/PageMode`
+
+- **Đích nhảy cấp trang (`zoom == 0`)**:
+  - Luôn xuất bookmark cấp trang `[level, title, page]` với đích `zoom = 0` (kế thừa mức thu phóng hiện tại của trình đọc), không gắn tọa độ `y` trong v1 để tránh lỗi nhảy lệch khung trên trang xoay `90°/270°` hoặc có `CropBox != MediaBox`.
+- **Bảo toàn `/PageMode` hiện có**:
+  - Chỉ gọi `doc.set_pagemode("UseOutlines")` khi `/PageMode` hiện tại là `""` hoặc `"UseNone"` (và không truyền `--no-open-panel`).
+  - Tuyệt đối giữ nguyên `"FullScreen"` (bài trình chiếu), `"UseAttachments"`, `"UseThumbs"`, `"UseOC"`.
+
+---
+
+## 5. An toàn Hệ thống Windows, Google DriveFS & Khóa Tệp (`WinError 32`)
+
+- **Ký tự ngoặc vuông `[Skill]` & tiếng Việt trong đường dẫn**:
+  - Trong PowerShell, mọi lệnh (`Test-Path`, `Copy-Item`, `Get-ChildItem`, `Set-Location`, `Remove-Item`) **BẮT BUỘC dùng `-LiteralPath`** để tránh diễn giải `[Skill]` thành mẫu wildcard.
+  - Trong Python, luôn dùng `pathlib.Path` và ép UTF-8 stdio (`sys.stdout.reconfigure(encoding="utf-8")`), đọc JSON bằng `encoding="utf-8-sig"`, ghi UTF-8 không BOM (`encoding="utf-8"`).
+  - Không dùng bí danh `python3` trên Windows (tránh Microsoft Store stub); luôn dùng `python` (hoặc `uv run`).
+- **Cách ly tệp tạm & Phục hồi `WinError 32`**:
+  - Mọi tệp trung gian (`probe.json`, `calibration.json`, `outline.json`, `renders/*.png`, `chunks/*.json`) nằm hoàn toàn trong `%TEMP%\v-pdf-bookmark\<sha256_8>\`; 0 tệp tạm trong thư mục chứa PDF người dùng.
+  - Ghi đầu ra nguyên tử: lưu sang `<out>.tmp.<pid>` rồi gọi `os.replace(tmp, out)`. Nếu người dùng đang mở `<stem>_bookmarked.pdf` trên Foxit/Acrobat/Edge dẫn đến `PermissionError` (`WinError 32`), script dọn sạch tệp `.tmp.<pid>` và trả **Exit Code `5`** (`FILE_LOCKED`) để Agent hướng dẫn người dùng đóng trình đọc hoặc lưu tên mới.

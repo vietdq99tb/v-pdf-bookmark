@@ -1,0 +1,449 @@
+"""Per-span legacy Vietnamese encoding decoder (TCVN3 / VNI-Windows),
+Unicode NFC normalizer, title hygiene cleaner, and TextLayerHealth scorer.
+
+Implements TextLayerHealth fields per specs/001-auto-pdf-bookmark/data-model.md.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Any
+
+import pymupdf
+
+# Standard TCVN3 (ABC / TCVN 5712:1993) single-byte mapping to Unicode NFC
+_TCVN3_MAP: dict[str, str] = {
+    "\xa1": "Ă",
+    "\xa2": "Â",
+    "\xa3": "Ê",
+    "\xa4": "Ô",
+    "\xa5": "Ơ",
+    "\xa6": "Ư",
+    "\xa7": "Đ",
+    "\xa8": "ă",
+    "\xa9": "â",
+    "\xaa": "ê",
+    "\xab": "ô",
+    "\xac": "ơ",
+    "\xad": "ư",
+    "\xae": "đ",
+    # a
+    "\xb5": "à",
+    "\xb6": "ả",
+    "\xb7": "ã",
+    "\xb8": "á",
+    "\xb9": "ạ",
+    # ă
+    "\xbb": "ằ",
+    "\xbc": "ẳ",
+    "\xbd": "ẵ",
+    "\xbe": "ắ",
+    "\xc6": "ặ",
+    # â
+    "\xc7": "ầ",
+    "\xc8": "ẩ",
+    "\xc9": "ẫ",
+    "\xca": "ấ",
+    "\xcb": "ậ",
+    # e
+    "\xcc": "è",
+    "\xce": "ẻ",
+    "\xcf": "ẽ",
+    "\xd0": "é",
+    "\xd1": "ẹ",
+    # ê
+    "\xd2": "ề",
+    "\xd3": "ể",
+    "\xd4": "ễ",
+    "\xd5": "ế",
+    "\xd6": "ệ",
+    # i
+    "\xd7": "ì",
+    "\xd8": "ỉ",
+    "\xdc": "ĩ",
+    "\xdd": "í",
+    "\xde": "ị",
+    # o
+    "\xdf": "ò",
+    "\xe1": "ỏ",
+    "\xe2": "õ",
+    "\xe3": "ó",
+    "\xe4": "ọ",
+    # ô
+    "\xe5": "ồ",
+    "\xe6": "ổ",
+    "\xe7": "ỗ",
+    "\xe8": "ố",
+    "\xe9": "ộ",
+    # ơ
+    "\xea": "ờ",
+    "\xeb": "ở",
+    "\xec": "ỡ",
+    "\xed": "ớ",
+    "\xee": "ợ",
+    # u
+    "\xef": "ù",
+    "\xf1": "ủ",
+    "\xf2": "ũ",
+    "\xf3": "ú",
+    "\xf4": "ụ",
+    # ư
+    "\xf5": "ừ",
+    "\xf6": "ử",
+    "\xf7": "ữ",
+    "\xf8": "ứ",
+    "\xf9": "ự",
+    # y
+    "\xfa": "ỳ",
+    "\xfb": "ỷ",
+    "\xfc": "ỹ",
+    "\xfd": "ý",
+    "\xfe": "ỵ",
+}
+
+# VNI-Windows 2-character vowel + diacritic combinations
+_VNI_TWO_CHAR: dict[str, str] = {}
+
+def _register_vni_pair(base: str, marks: dict[str, str]) -> None:
+    for suffix, out in marks.items():
+        _VNI_TWO_CHAR[base + suffix] = out
+        # Support mixed-case suffix (e.g. Title Case 'A' + lowercase mark or uppercase mark)
+        if base.isupper():
+            _VNI_TWO_CHAR[base + suffix.lower()] = out.upper()
+            _VNI_TWO_CHAR[base + suffix.upper()] = out.upper()
+
+
+# Plain vowels: a, e, o, u, y + tones (ù=sắc, ø=huyền, û=hỏi, õ=ngã, ï=nặng)
+_register_vni_pair("a", {"\xf9": "á", "\xf8": "à", "\xfb": "ả", "\xf5": "ã", "\xef": "ạ"})
+_register_vni_pair("A", {"\xd9": "Á", "\xd8": "À", "\xdb": "Ả", "\xd5": "Ã", "\xcf": "Ạ"})
+_register_vni_pair("e", {"\xf9": "é", "\xf8": "è", "\xfb": "ẻ", "\xf5": "ẽ", "\xef": "ẹ"})
+_register_vni_pair("E", {"\xd9": "É", "\xd8": "È", "\xdb": "Ẻ", "\xd5": "Ẽ", "\xcf": "Ẹ"})
+_register_vni_pair("o", {"\xf9": "ó", "\xf8": "ò", "\xfb": "ỏ", "\xf5": "õ", "\xef": "ọ"})
+_register_vni_pair("O", {"\xd9": "Ó", "\xd8": "Ò", "\xdb": "Ỏ", "\xd5": "Õ", "\xcf": "Ọ"})
+_register_vni_pair("u", {"\xf9": "ú", "\xf8": "ù", "\xfb": "ủ", "\xf5": "ũ", "\xef": "ụ"})
+_register_vni_pair("U", {"\xd9": "Ú", "\xd8": "Ù", "\xdb": "Ủ", "\xd5": "Ũ", "\xcf": "Ụ"})
+_register_vni_pair("y", {"\xf9": "ý", "\xf8": "ỳ", "\xfb": "ỷ", "\xf5": "ỹ", "\xef": "ỵ"})
+_register_vni_pair("Y", {"\xd9": "Ý", "\xd8": "Ỳ", "\xdb": "Ỷ", "\xd5": "Ỹ", "\xcf": "Ỵ"})
+
+# Circumflex vowels: â, ê, ô (â=bare, á=sắc, à=huyền, å=hỏi, ã=ngã, ä=nặng)
+_register_vni_pair("a", {"\xe2": "â", "\xe1": "ấ", "\xe0": "ầ", "\xe5": "ẩ", "\xe3": "ẫ", "\xe4": "ậ"})
+_register_vni_pair("A", {"\xc2": "Â", "\xc1": "Ấ", "\xc0": "Ầ", "\xc5": "Ẩ", "\xc3": "Ẫ", "\xc4": "Ậ"})
+_register_vni_pair("e", {"\xe2": "ê", "\xe1": "ế", "\xe0": "ề", "\xe5": "ể", "\xe3": "ễ", "\xe4": "ệ"})
+_register_vni_pair("E", {"\xc2": "Ê", "\xc1": "Ế", "\xc0": "Ề", "\xc5": "Ể", "\xc3": "Ễ", "\xc4": "Ệ"})
+_register_vni_pair("o", {"\xe2": "ô", "\xe1": "ố", "\xe0": "ồ", "\xe5": "ổ", "\xe3": "ỗ", "\xe4": "ộ"})
+_register_vni_pair("O", {"\xc2": "Ô", "\xc1": "Ố", "\xc0": "Ồ", "\xc5": "Ổ", "\xc3": "Ỗ", "\xc4": "Ộ"})
+
+# Breve vowel: ă (ê=bare, é=sắc, è=huyền, ú=hỏi, ü=ngã, ë=nặng)
+_register_vni_pair("a", {"\xea": "ă", "\xe9": "ắ", "\xe8": "ằ", "\xfa": "ẳ", "\xfc": "ẵ", "\xeb": "ặ"})
+_register_vni_pair("A", {"\xca": "Ă", "\xc9": "Ắ", "\xc8": "Ằ", "\xda": "Ẳ", "\xdc": "Ẵ", "\xcb": "Ặ"})
+
+# Horn vowels: ơ (\xf4/\xd4) and ư (\xf6/\xd6) + tones
+_register_vni_pair("\xf4", {"\xf9": "ớ", "\xf8": "ờ", "\xfb": "ở", "\xf5": "ỡ", "\xef": "ợ"})
+_register_vni_pair("\xd4", {"\xd9": "Ớ", "\xd8": "Ờ", "\xdb": "Ở", "\xd5": "Ỡ", "\xcf": "Ợ"})
+_register_vni_pair("\xf6", {"\xf9": "ứ", "\xf8": "ừ", "\xfb": "ử", "\xf5": "ữ", "\xef": "ự"})
+_register_vni_pair("\xd6", {"\xd9": "Ứ", "\xd8": "Ừ", "\xdb": "Ử", "\xd5": "Ữ", "\xcf": "Ự"})
+
+# VNI-Windows single-character letters
+_VNI_ONE_CHAR: dict[str, str] = {
+    "\xf1": "đ",
+    "\xd1": "Đ",
+    "\xf4": "ơ",
+    "\xd4": "Ơ",
+    "\xf6": "ư",
+    "\xd6": "Ư",
+    "\xed": "í",
+    "\xcd": "Í",
+    "\xec": "ì",
+    "\xcc": "Ì",
+    "\xe6": "ỉ",
+    "\xc6": "Ỉ",
+    "\xf3": "ĩ",
+    "\xd3": "Ĩ",
+    "\xf2": "ị",
+    "\xd2": "Ị",
+    "\xee": "ỵ",
+    "\xce": "Ỵ",
+}
+
+_FONT_SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
+_UNICODE_WS_RE = re.compile(r"[\u00a0\u1680\u2000-\u200b\u202f\u205f\u3000\ufeff]")
+_CONTROL_WS_RE = re.compile(r"[\r\n\t]+")
+_CONTROL_STRIP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Dot leaders & trailing page numbers (Arabic or Roman) after leaders or >=2 spaces
+_LEADER_AND_PAGE_RE = re.compile(
+    r"(?:\s*(?:\.{2,}|\u2026+|(?:\.\s+){2,}\.?|-{4,}|_{3,})\s*(?:[ivxlcdmIVXLCDM]{1,7}|\d{1,5})?\s*)$"
+)
+_SPACED_TRAILING_PAGE_RE = re.compile(r"\s{2,}(?:[ivxlcdmIVXLCDM]{1,6}|\d{1,4})\s*$")
+_YEAR_RANGE_END_RE = re.compile(r"(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}\s*$")
+_BROKEN_OCR_TOKEN_RE = re.compile(
+    r"(?:[A-Za-zÀ-ỹ]+['`^~][A-Za-zÀ-ỹ]+|[A-Za-z]{2,}\d[A-Za-z]{1,})"
+)
+
+
+def _strip_subset_prefix(font_name: str) -> str:
+    return _FONT_SUBSET_PREFIX_RE.sub("", (font_name or "").strip())
+
+
+def detect_legacy_font(font_name: str | None) -> str | None:
+    """Identify whether a PDF span font name belongs to TCVN3 or VNI-Windows."""
+    if not font_name:
+        return None
+    base = _strip_subset_prefix(font_name)
+    low = base.lower()
+    if low.startswith(".vn"):
+        return "TCVN3"
+    if low.startswith("vni-") or low.startswith("vni_") or low.startswith("vni "):
+        return "VNI-Windows"
+    return None
+
+
+def is_tcvn3_all_caps_font(font_name: str | None) -> bool:
+    """Return True for all-caps TCVN3 fonts such as .VnTimeH, .VnArialH."""
+    if not font_name:
+        return False
+    base = _strip_subset_prefix(font_name)
+    return bool(re.match(r"^\.vn[a-z0-9_-]*h$", base, flags=re.IGNORECASE))
+
+
+def normalize_nfc(text: str) -> str:
+    """Normalize whitespace variants, Arial soft-hyphen artifacts, and convert to Unicode NFC."""
+    if not text:
+        return ""
+    cleaned = _UNICODE_WS_RE.sub(" ", text).replace("\u00ad", "-")
+    return unicodedata.normalize("NFC", cleaned)
+
+
+def decode_tcvn3(text: str, *, all_caps: bool = False) -> str:
+    """Decode a TCVN3 (ABC) encoded string to clean Unicode NFC."""
+    if not text:
+        return ""
+    out_chars = [_TCVN3_MAP.get(ch, ch) for ch in text]
+    decoded = "".join(out_chars)
+    if all_caps:
+        decoded = decoded.upper()
+    return normalize_nfc(decoded)
+
+
+def decode_vni(text: str) -> str:
+    """Decode a VNI-Windows encoded string to clean Unicode NFC."""
+    if not text:
+        return ""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if i + 1 < n:
+            pair = text[i : i + 2]
+            mapped = _VNI_TWO_CHAR.get(pair)
+            if mapped is not None:
+                out.append(mapped)
+                i += 2
+                continue
+        ch = text[i]
+        out.append(_VNI_ONE_CHAR.get(ch, ch))
+        i += 1
+    return normalize_nfc("".join(out))
+
+
+def decode_span_text(text: str, font_name: str | None) -> str:
+    """Decode a single PDF span based on its font, leaving Unicode spans untouched."""
+    if not text:
+        return ""
+    encoding = detect_legacy_font(font_name)
+    if encoding == "TCVN3":
+        return decode_tcvn3(text, all_caps=is_tcvn3_all_caps_font(font_name))
+    if encoding == "VNI-Windows":
+        return decode_vni(text)
+    return normalize_nfc(text)
+
+
+def strip_vietnamese_diacritics(text: str) -> str:
+    """Convert Vietnamese text to ASCII-folded lowercase for fuzzy anchor matching."""
+    if not text:
+        return ""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", replaced)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return stripped.lower()
+
+
+def clean_title(text: str) -> str:
+    """Clean a bookmark/ToC title while preserving NFC and uppercase acronyms (UBND/HĐQT)."""
+    if not text:
+        return ""
+    s = _UNICODE_WS_RE.sub(" ", text)
+    s = _CONTROL_WS_RE.sub(" ", s)
+    s = _CONTROL_STRIP_RE.sub("", s)
+    s = unicodedata.normalize("NFC", s).strip()
+
+    # Repeatedly strip dot-leaders + trailing page labels (preserving year ranges)
+    while True:
+        new_s = _LEADER_AND_PAGE_RE.sub("", s).strip()
+        if new_s != s:
+            s = new_s
+            continue
+        if not _YEAR_RANGE_END_RE.search(s):
+            new_s2 = _SPACED_TRAILING_PAGE_RE.sub("", s).strip()
+            if new_s2 != s:
+                s = new_s2
+                continue
+        break
+
+    # Collapse interior multi-spaces and strip lingering trailing separator dots
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    s = re.sub(r"\s*(?:\.{2,}|\u2026+)\s*$", "", s).strip()
+    return unicodedata.normalize("NFC", s)
+
+
+def score_mojibake(text: str) -> float:
+    """Score the proportion [0.0, 1.0] of mojibake, PUA, replacement, or fake-OCR tokens."""
+    if not text:
+        return 0.0
+    non_ws = [ch for ch in text if not ch.isspace()]
+    if not non_ws:
+        return 0.0
+
+    bad_chars = 0
+    for ch in non_ws:
+        cp = ord(ch)
+        if ch == "\ufffd" or (0xE000 <= cp <= 0xF8FF) or cp < 0x20 or (0x7F <= cp <= 0x9F):
+            bad_chars += 1
+
+    char_ratio = bad_chars / len(non_ws)
+
+    tokens = re.findall(r"\S+", text)
+    broken_tokens = 0
+    for tok in tokens:
+        if "\ufffd" in tok or any(0xE000 <= ord(c) <= 0xF8FF for c in tok):
+            broken_tokens += 1
+        elif _BROKEN_OCR_TOKEN_RE.search(tok):
+            # Ignore common short technical tags like v1, 3D, H2O
+            if not re.match(r"^(?:v\d+|3d|2d|h2o|co2|b2b|b2c|p\d+)$", tok, re.IGNORECASE):
+                broken_tokens += 1
+
+    token_ratio = (broken_tokens / len(tokens)) if tokens else 0.0
+    return round(min(1.0, max(char_ratio, token_ratio * 0.85)), 4)
+
+
+def _sample_page_indices(page_count: int, max_samples: int = 30) -> list[int]:
+    if page_count <= max_samples:
+        return list(range(page_count))
+    indices: set[int] = set()
+    # Always inspect first 6 and last 6 pages (front/back ToC & legacy fonts)
+    for i in range(min(6, page_count)):
+        indices.add(i)
+    for i in range(max(0, page_count - 6), page_count):
+        indices.add(i)
+    # Evenly sample across the remainder
+    remaining = max_samples - len(indices)
+    if remaining > 0:
+        step = page_count / (remaining + 1)
+        for k in range(1, remaining + 1):
+            indices.add(min(page_count - 1, int(round(k * step))))
+    return sorted(indices)
+
+
+def _page_full_image_coverage(page: pymupdf.Page) -> float:
+    """Compute the largest single-image coverage ratio relative to page area."""
+    page_area = abs(page.rect.width * page.rect.height)
+    if page_area <= 0:
+        return 0.0
+    max_cov = 0.0
+    try:
+        img_infos = page.get_image_info(xrefs=False)
+    except Exception:
+        return 0.0
+    for info in img_infos:
+        bbox = info.get("bbox")
+        if not bbox:
+            continue
+        rect = pymupdf.Rect(bbox) & page.rect
+        if rect.is_empty:
+            continue
+        cov = abs(rect.width * rect.height) / page_area
+        if cov > max_cov:
+            max_cov = cov
+    return min(1.0, max_cov)
+
+
+def extract_page_decoded_text(page: pymupdf.Page) -> tuple[str, set[str]]:
+    """Extract page text decoded per-span for legacy VN fonts, returning (text, legacy_fonts)."""
+    legacy_found: set[str] = set()
+    lines_out: list[str] = []
+    text_dict = page.get_text("dict")
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            parts: list[str] = []
+            for span in line.get("spans", []):
+                font = span.get("font", "")
+                enc = detect_legacy_font(font)
+                if enc:
+                    legacy_found.add(enc)
+                raw = span.get("text", "")
+                if raw:
+                    parts.append(decode_span_text(raw, font))
+            line_text = "".join(parts).strip()
+            if line_text:
+                lines_out.append(line_text)
+    return "\n".join(lines_out), legacy_found
+
+
+def assess_text_layer_health(
+    doc: pymupdf.Document,
+    sample_pages: list[int] | None = None,
+) -> dict[str, Any]:
+    """Assess PDF text layer health per TextLayerHealth schema in data-model.md."""
+    page_count = doc.page_count
+    if page_count <= 0:
+        return {
+            "classification": "scanned_image_only",
+            "avg_chars_per_page": 0.0,
+            "legacy_fonts_detected": [],
+            "mojibake_ratio": 0.0,
+            "full_page_image_ratio": 0.0,
+        }
+
+    indices = sample_pages if sample_pages is not None else _sample_page_indices(page_count)
+    total_chars = 0
+    full_img_pages = 0
+    legacy_fonts: set[str] = set()
+    decoded_chunks: list[str] = []
+
+    for idx in indices:
+        if idx < 0 or idx >= page_count:
+            continue
+        page = doc[idx]
+        text, page_legacy = extract_page_decoded_text(page)
+        legacy_fonts.update(page_legacy)
+        char_count = len(re.sub(r"\s+", "", text))
+        total_chars += char_count
+        if text:
+            decoded_chunks.append(text)
+        if _page_full_image_coverage(page) >= 0.85:
+            full_img_pages += 1
+
+    sampled_n = max(1, len(indices))
+    avg_chars = round(total_chars / sampled_n, 2)
+    full_img_ratio = round(full_img_pages / sampled_n, 4)
+    combined_text = "\n".join(decoded_chunks)
+    mojibake = score_mojibake(combined_text)
+
+    if avg_chars < 15.0 and (full_img_ratio >= 0.5 or avg_chars < 5.0):
+        classification = "scanned_image_only"
+    elif (full_img_ratio >= 0.85 and mojibake >= 0.15) or mojibake >= 0.30:
+        classification = "hybrid_fake_ocr"
+    elif legacy_fonts:
+        classification = "digital_legacy_vn"
+    else:
+        classification = "digital_clean"
+
+    return {
+        "classification": classification,
+        "avg_chars_per_page": avg_chars,
+        "legacy_fonts_detected": sorted(legacy_fonts),
+        "mojibake_ratio": mojibake,
+        "full_page_image_ratio": full_img_ratio,
+    }

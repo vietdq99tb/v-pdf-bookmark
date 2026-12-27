@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://v-pdf-bookmark.local/schemas/outline-and-receipt.schema.json",
+  "title": "V-PDF Bookmark Outline & Verification Receipt Schemas",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/BookmarkOutlineDocument" },
+    { "$ref": "#/$defs/VerificationReceipt" }
+  ],
+  "$defs": {
+    "BookmarkNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "title", "page"],
+      "properties": {
+        "level": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "1-based outline hierarchy level (root must be 1; consecutive upward step max +1 after sanitization)."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Clean Unicode NFC bookmark title free of control characters, dot-leaders, and stray trailing page numbers."
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based physical target page number within 1..page_count."
+        },
+        "printed_page": {
+          "type": ["string", "null"],
+          "description": "Original printed page label (e.g., 'i', 'iv', '12') for audit and preview display."
+        },
+        "anchor_verified": {
+          "type": ["boolean", "null"],
+          "description": "Whether this entry or its calibration segment passed body-page anchor verification."
+        },
+        "warning": {
+          "type": ["string", "null"],
+          "description": "Optional human-readable warning flagging uncertain page match or anomaly."
+        }
+      }
+    },
+    "BookmarkOutlineDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "source_pdf", "extraction_tier", "chunked", "confidence", "entries"],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "source_pdf": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "extraction_tier": {
+          "type": "string",
+          "enum": [
+            "link_goto",
+            "printed_toc",
+            "vision_toc",
+            "body_headings",
+            "scanned_short",
+            "opt_in_ocr",
+            "custom"
+          ]
+        },
+        "chunked": {
+          "type": "boolean"
+        },
+        "chunks_processed": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "integer", "minimum": 1 },
+              { "type": "integer", "minimum": 1 }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "confidence": {
+          "type": "string",
+          "enum": ["high", "medium", "low"]
+        },
+        "legal_budget_capped": {
+          "type": "boolean",
+          "default": false
+        },
+        "one_shot_eligible": {
+          "type": ["boolean", "null"],
+          "description": "Optional pre-computed 1-shot eligibility flag (always false when chunked is true or extraction_tier is body_headings, scanned_short, or opt_in_ocr)."
+        },
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/BookmarkNode" }
+        }
+      }
+    },
+    "VerificationReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "source_pdf",
+        "output_pdf",
+        "source_untouched",
+        "page_count_before",
+        "page_count_after",
+        "expected_bookmark_count",
+        "actual_bookmark_count",
+        "max_depth",
+        "page_mode_applied",
+        "nfc_clean",
+        "bounds_valid",
+        "zoom_inherit_valid"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL"]
+        },
+        "source_pdf": { "type": "string", "minLength": 1 },
+        "output_pdf": { "type": "string", "minLength": 1 },
+        "backup_pdf": { "type": ["string", "null"] },
+        "source_untouched": { "type": "boolean" },
+        "page_count_before": { "type": "integer", "minimum": 1 },
+        "page_count_after": { "type": "integer", "minimum": 1 },
+        "expected_bookmark_count": { "type": "integer", "minimum": 0 },
+        "actual_bookmark_count": { "type": "integer", "minimum": 0 },
+        "max_depth": { "type": "integer", "minimum": 0 },
+        "sanitizer_adjustments": { "type": "integer", "minimum": 0 },
+        "page_mode_applied": { "type": "string" },
+        "nfc_clean": { "type": "boolean" },
+        "bounds_valid": { "type": "boolean" },
+        "zoom_inherit_valid": { "type": "boolean" },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

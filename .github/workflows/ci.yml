@@ -1,0 +1,146 @@
+name: CI — V-PDF Bookmark Regression & Skill Packaging
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-core-tests:
+    name: Linux Python ${{ matrix.python-version }} (Core Suite + Hygiene)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install runtime and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pymupdf>=1.24" "pytest>=8.0" "pypdf>=4.0"
+
+      - name: Verify UTF-8 no-BOM, zero import fitz, and clean tree
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          errors = []
+          for p in sorted(root.rglob("*")):
+              if ".git" in p.parts:
+                  continue
+              if p.name in ("__pycache__", ".pytest_cache", ".venv"):
+                  errors.append(f"CACHE_DIR:{p}")
+              if p.is_file() and p.suffix in (".py", ".md", ".json", ".ps1", ".yml", ".yaml", ".toml"):
+                  raw = p.read_bytes()
+                  if raw.startswith(b"\xef\xbb\xbf"):
+                      errors.append(f"UTF8_BOM:{p}")
+                  txt = raw.decode("utf-8")
+                  if p.suffix == ".py" and re.search(r"^\s*(?:import\s+fitz\b|from\s+fitz\b)", txt, re.M):
+                      errors.append(f"DEPRECATED_FITZ:{p}")
+
+          if errors:
+              print("HYGIENE_FAIL:", errors)
+              sys.exit(1)
+          print("HYGIENE_OK")
+          PY
+
+      - name: Run cross-platform pytest suite (97 core tests)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B -m pytest -o "cache_dir=/tmp/vpdf-pytest-cache" tests/ --ignore=tests/test_install_ps1.py -v
+
+  windows-full-suite-and-skill-package:
+    name: Windows Python 3.12 (Full 102 Tests + .skill Package Smoke)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pymupdf>=1.24" "pytest>=8.0" "pypdf>=4.0"
+
+      - name: Run full 102-test suite including install.ps1 integration
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m pytest -o "cache_dir=$env:RUNNER_TEMP\vpdf-pytest-cache" tests/ -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package v-pdf-bookmark.skill, unpack via Expand-Archive, and verify CLI smoke
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgPath = Join-Path $env:RUNNER_TEMP "v-pdf-bookmark.skill"
+          $zipPath = Join-Path $env:RUNNER_TEMP "v-pdf-bookmark.zip"
+          $unpackDir = Join-Path $env:RUNNER_TEMP "unpacked_skill"
+
+          $py = @'
+          import os, pathlib, sys, zipfile
+
+          root = pathlib.Path(".").resolve()
+          out_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "v-pdf-bookmark.skill"
+          runtime_files = [
+              "SKILL.md",
+              "scripts/vpdf_bookmark.py",
+              "scripts/_vn_encoding.py",
+              "scripts/_toc_sanitizer.py",
+              "scripts/_pdf_probe.py",
+              "scripts/_chunk_stitcher.py",
+              "scripts/_pdf_writer.py",
+              "scripts/ocr_chunk_worker.py",
+              "scripts/install.ps1",
+              "references/outline-schema.json",
+              "references/vietnamese-patterns.md",
+              "references/pdf-edge-cases.md",
+          ]
+          with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+              for rel in runtime_files:
+                  src = root / rel
+                  assert src.is_file(), f"Missing runtime file: {rel}"
+                  zf.write(src, f"v-pdf-bookmark/{rel}")
+
+          with zipfile.ZipFile(out_path, "r") as zf:
+              bad = zf.testzip()
+              assert bad is None, f"Corrupt zip member: {bad}"
+              names = zf.namelist()
+              assert len(names) == 12, f"Expected 12 entries, got {len(names)}"
+          print("SKILL_PACKAGE_OK:", out_path, "entries=12")
+          '@
+          $py | python -B -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item -LiteralPath $pkgPath -Destination $zipPath -Force
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $unpackDir -Force
+          $cli = Join-Path $unpackDir "v-pdf-bookmark\scripts\vpdf_bookmark.py"
+          python -B $cli --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Windows .skill unpack & CLI smoke verification PASSED."

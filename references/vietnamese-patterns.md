@@ -1,0 +1,66 @@
+# Vietnamese & English PDF Heading Patterns, ToC vs Index & Legal Budget Reference
+
+Tài liệu tham chiếu này hướng dẫn tầng suy luận AI (`SKILL.md`) và các bộ trích xuất Python (`scripts/_pdf_probe.py`, `scripts/_toc_sanitizer.py`, `scripts/_chunk_stitcher.py`) khi phân tích cấu trúc sách, giáo trình, báo cáo, luận văn và văn bản pháp luật Việt Nam / tiếng Anh.
+
+---
+
+## 1. Bậc Phân cấp Tiêu đề Chuẩn (Vietnamese & English Hierarchies)
+
+### 1.1 Văn bản Pháp luật Việt Nam (`Luật`, `Bộ luật`, `Nghị định`, `Thông tư`, `Quyết định`)
+
+Thứ tự phân cấp chuẩn theo Luật Ban hành văn bản quy phạm pháp luật:
+
+| Bậc ưu tiên | Mẫu tiếng Việt | Ví dụ |
+| :---: | :--- | :--- |
+| **1 (Cao nhất)** | `PHẦN THỨ NHẤT` / `PHẦN I` / `PHẦN 1` | `PHẦN THỨ NHẤT: QUY ĐỊNH CHUNG` |
+| **2** | `CHƯƠNG I` / `Chương 1` | `Chương I: Những quy định chung` |
+| **3** | `Mục 1` / `MỤC I` | `Mục 1. Giao dịch dân sự` |
+| **4** | `Tiểu mục 1` / `Tiểu mục I` | `Tiểu mục 1. Điều kiện có hiệu lực` |
+| **5** | `Điều 1.` / `Điều 1:` / `Điều 1` | `Điều 1. Phạm vi điều chỉnh` |
+
+*Lưu ý quan trọng*:
+- Nếu văn bản không có `Phần`, thì `Chương` tự động là cấp 1 (bộ chuẩn hóa ngăn xếp `_toc_sanitizer.py` sẽ bảo toàn quan hệ ngang hàng giữa các cấp anh em).
+- **Quy tắc Ngân sách Nút Pháp luật (`~250` nút — `FR-011`)**:
+  - **Giữ đầy đủ `Điều`** khi: (a) người dùng yêu cầu tường minh (`"lấy đủ Điều"`), HOẶC (b) văn bản **không có cấp cao hơn** (`Phần`/`Chương`/`Mục` — ví dụ Thông tư hoặc Quyết định chỉ có `Điều 1..35`), HOẶC (c) tổng số nút kể cả `Điều` `<= 250`.
+  - **Rút gọn trên cấp `Điều`** (đặt `legal_budget_capped: true`) CHỈ khi văn bản **có ít nhất 1 cấp cao hơn** (`Phần`/`Chương`/`Mục`) **VÀ** tổng số nút gồm cả `Điều` vượt quá `250` (ví dụ Bộ luật Dân sự 689 Điều). Thông báo rõ số lượng `Điều` đã ẩn và cách mở rộng trong 1 câu chat (`"lấy thêm cấp Điều"`).
+
+### 1.2 Sách, Giáo trình, Luận văn & Báo cáo (VN & EN)
+
+| Bậc gợi ý | Mẫu tiếng Việt | Mẫu tiếng Anh |
+| :---: | :--- | :--- |
+| **1** | `Phần I`, `Chương 1`, `CHƯƠNG I`, `Lời nói đầu`, `Mở đầu`, `Kết luận`, `Phụ lục A`, `Tài liệu tham khảo` | `Part I`, `Chapter 1`, `Preface`, `Introduction`, `Conclusion`, `Appendix A`, `References`, `Bibliography` |
+| **2** | `1.1 ...`, `I. ...`, `Mục 1`, `Bài 1`, `Chủ đề 1` | `1.1 ...`, `Section 1`, `Unit 1`, `Module 1` |
+| **3** | `1.1.1 ...`, `A. ...`, `1) ...`, `Tiểu mục 1` | `1.1.1 ...`, `Subsection 1.1` |
+| **4+** | `1.1.1.1 ...` (chỉ giữ khi người dùng yêu cầu `--max-depth >= 4`) | `1.1.1.1 ...` |
+
+- Mặc định khi người dùng **không** nêu giới hạn: sách/giáo trình/báo cáo lấy tối đa **3 cấp** để cây điều hướng gọn gàng.
+
+---
+
+## 2. Quét Mục lục Đầu & Cuối Sách vs Loại trừ Chỉ mục (Index)
+
+### 2.1 Vị trí Mục lục trong Xuất bản Việt Nam
+- Sách dịch, tiểu thuyết, sách lý luận và nhiều giáo trình Việt Nam đặt **`MỤC LỤC`** ở **cuối sách** (2–25 trang cuối cùng), thậm chí nằm ngay cạnh `Tài liệu tham khảo` hoặc `Chỉ mục (Index)`.
+- Luôn quét đồng thời vùng đầu (`1..min(25, ceil(15%))`) và vùng cuối (`max(1, N - min(25, ceil(15%)) + 1)..N`).
+
+### 2.2 Từ khóa Nhận diện Mục lục vs Loại trừ Chỉ mục
+
+| Nhóm | Tiêu đề điển hình | Dấu hiệu cấu trúc |
+| :--- | :--- | :--- |
+| **Mục lục hợp lệ (Include)** | `MỤC LỤC`, `Mục lục`, `Mục Lục`, `TABLE OF CONTENTS`, `CONTENTS`, `DANH MỤC NỘI DUNG` | Mỗi dòng có **1 số trang đích** ở lề phải hoặc sau dấu chấm dẫn (`.....`); thứ tự số trang **tăng dần đơn điệu** (cho phép chuyển từ số La Mã `i..xx` sang số Ả Rập `1..N`). |
+| **Chỉ mục / Phụ bảng (Exclude)** | `CHỈ MỤC`, `CHỈ MỤC TỪ KHÓA`, `INDEX`, `SUBJECT INDEX`, `AUTHOR INDEX`, `BẢNG TRA CỨU`, `DANH MỤC HÌNH`, `DANH MỤC BẢNG`, `LIST OF FIGURES`, `LIST OF TABLES`, `TÀI LIỆU THAM KHẢO`, `REFERENCES`, `BIBLIOGRAPHY` | Chỉ mục có nhiều mục liệt kê **nhiều số trang cách nhau bằng dấu phẩy** (`12, 45, 89`, `23-25, 102`), sắp xếp theo bảng chữ cái A–Z thay vì thứ tự số trang tăng dần. |
+
+---
+
+## 3. Quy tắc Làm sạch Tiêu đề & Lọc Nhiễu Thân bài
+
+1. **Làm sạch tiêu đề Mục lục**:
+   - Chuẩn hóa Unicode về **NFC** (`unicodedata.normalize("NFC", title)`).
+   - Xóa ký tự điều khiển (`\x00`, `\r`, `\n`, `\t`), gộp khoảng trắng liên tiếp.
+   - Xóa dấu chấm dẫn (`.....`, `…`, `. . . .`) và số trang thừa ở cuối tiêu đề.
+   - **Không nhầm năm trong tiêu đề thành số trang**: các mẫu như `2020 - 2025`, `giai đoạn 2025–2030`, `(2024)` nằm giữa tiêu đề không phải số trang đích; chỉ tách số trang khi có dấu chấm dẫn, khoảng trắng cột rõ rệt hoặc nằm tại cột lề phải chuẩn của bảng Mục lục.
+   - **Giữ nguyên hoa/thường gốc**: KHÔNG tự động `.title()` vì làm hỏng từ viết tắt tiếng Việt & tiếng Anh (`UBND`, `HĐQT`, `CNTT`, `TNHH`, `AI`, `PDF`, `ISO`, `ASEAN`).
+2. **Loại trừ nhiễu khi trích tiêu đề thân bài (Tier 3)**:
+   - Tiêu đề lặp đầu/cuối trang (running header/footer) ở dải 12% trên/dưới trang, phát hiện qua cửa sổ trượt 10–14 trang (bắt được cả tiêu đề lặp theo từng chương lẫn chẵn/lẻ).
+   - Văn bản watermark xoay nghiêng (`abs(span["dir"][1]) > 0.05`).
+   - Dòng chú thích bắt đầu bằng: `Hình `, `Bảng `, `Sơ đồ `, `Biểu đồ `, `Ảnh `, `Figure `, `Fig. `, `Table `, `Chart `, `Box `.
