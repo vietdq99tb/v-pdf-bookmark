@@ -273,8 +273,9 @@ def verify_anchors(
     source_pdf: Path | str,
     window: int = 25,
 ) -> dict[str, Any]:
-    """Verify multi-anchor printed->physical mappings using multi-signal scoring,
-    auxiliary /PageLabels corroboration, dense ToC exclusion, and weighted segment voting.
+    """Verify multi-anchor printed->physical mappings using lazy two-pass window-first
+    extraction, multi-signal scoring, auxiliary /PageLabels corroboration, dense ToC
+    exclusion, and weighted segment voting.
     """
     page_count = doc.page_count
     page_texts: dict[int, list[str]] = {}
@@ -282,49 +283,72 @@ def verify_anchors(
     has_page_labels = bool(get_page_labels_safe(doc))
     page_labels_map: dict[int, str] = {}
 
-    for idx in range(page_count):
-        pg = doc[idx]
-        pnum = idx + 1
-        frags = _extract_decoded_fragments(pg)
-        page_frags[pnum] = (float(pg.rect.height), frags)
-        if frags:
-            ordered = sorted(frags, key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
-            page_texts[pnum] = [f["text"] for f in ordered if f["text"]]
-        else:
-            txt, _ = extract_page_decoded_text(pg)
-            page_texts[pnum] = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-        if has_page_labels:
-            try:
-                page_labels_map[pnum] = str(pg.get_label() or "")
-            except Exception:
-                page_labels_map[pnum] = ""
-
-    chrome_positions, _ = _detect_sliding_window_chrome(page_frags)
-
-    # Compute modal body font size across non-chrome horizontal fragments
-    size_weights: Counter[float] = Counter()
-    for pnum, (_h, frags) in page_frags.items():
-        for f_idx, frag in enumerate(frags):
-            if (pnum, f_idx) in chrome_positions or abs(frag["dir"][1]) > 0.05:
+    def _ensure_pages(pnums: Sequence[int]) -> None:
+        for pnum in pnums:
+            if pnum < 1 or pnum > page_count or pnum in page_texts:
                 continue
-            txt = frag["text"].strip()
-            if len(txt) < 3:
-                continue
-            bucket = round(float(frag["font_size"]) * 2.0) / 2.0
-            size_weights[bucket] += len(txt)
-    modal_body_size = size_weights.most_common(1)[0][0] if size_weights else 11.0
+            pg = doc[pnum - 1]
+            frags = _extract_decoded_fragments(pg)
+            page_frags[pnum] = (float(pg.rect.height), frags)
+            if frags:
+                ordered = sorted(frags, key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
+                page_texts[pnum] = [f["text"] for f in ordered if f["text"]]
+            else:
+                txt, _ = extract_page_decoded_text(pg)
+                page_texts[pnum] = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+            if has_page_labels:
+                try:
+                    page_labels_map[pnum] = str(pg.get_label() or "")
+                except Exception:
+                    page_labels_map[pnum] = ""
 
-    anchor_titles = [clean_title(str(item.get("title", ""))) for item in anchors]
-    toc_pages = _identify_toc_like_pages(page_texts, anchor_titles=anchor_titles)
-    all_pages = list(range(1, page_count + 1))
+    def _compute_stats() -> tuple[set[tuple[int, int]], float, set[int]]:
+        ch_pos, _ = _detect_sliding_window_chrome(page_frags)
+        size_weights: Counter[float] = Counter()
+        for pnum, (_h, frags) in page_frags.items():
+            for f_idx, frag in enumerate(frags):
+                if (pnum, f_idx) in ch_pos or abs(frag["dir"][1]) > 0.05:
+                    continue
+                txt = frag["text"].strip()
+                if len(txt) < 3:
+                    continue
+                bucket = round(float(frag["font_size"]) * 2.0) / 2.0
+                size_weights[bucket] += len(txt)
+        m_size = size_weights.most_common(1)[0][0] if size_weights else 11.0
+        t_pages = _identify_toc_like_pages(page_texts, anchor_titles=anchor_titles)
+        return ch_pos, m_size, t_pages
 
-    prelim: list[dict[str, Any]] = []
+    parsed_anchors: list[tuple[str, str, int | None, int | None]] = []
+    anchor_titles: list[str] = []
+    pass1_pages: set[int] = set()
+    chrome_pad = min(10, max(3, int(window)))
+    has_unnumbered_anchor = False
+
     for item in anchors:
         title = clean_title(str(item.get("title", "")))
         printed_raw = str(item.get("printed_page", "")).strip()
         roman_val = parse_roman(printed_raw)
         arabic_val = int(printed_raw) if printed_raw.isdigit() else None
+        parsed_anchors.append((title, printed_raw, roman_val, arabic_val))
+        anchor_titles.append(title)
+        if arabic_val is not None:
+            lo = max(1, arabic_val - window - chrome_pad)
+            hi = min(page_count, arabic_val + window + chrome_pad)
+            pass1_pages.update(range(lo, hi + 1))
+        elif roman_val is not None:
+            hi = min(page_count, max(30, roman_val + window) + chrome_pad)
+            pass1_pages.update(range(1, hi + 1))
+        else:
+            has_unnumbered_anchor = True
 
+    # Pass 1: lazy window-first extraction around numbered anchors
+    _ensure_pages(sorted(pass1_pages))
+    chrome_positions, modal_body_size, toc_pages = _compute_stats()
+    all_pages = list(range(1, page_count + 1))
+
+    prelim: list[dict[str, Any]] = []
+    needs_fallback = has_unnumbered_anchor
+    for title, printed_raw, roman_val, arabic_val in parsed_anchors:
         match_kw = {
             "printed_raw": printed_raw,
             "page_frags": page_frags,
@@ -332,28 +356,24 @@ def verify_anchors(
             "modal_body_size": modal_body_size,
             "page_labels_map": page_labels_map,
         }
-
-        # Narrow search window around expected value first, then expand globally
         if arabic_val is not None:
             lo = max(1, arabic_val - window)
             hi = min(page_count, arabic_val + window)
-            near_pages = list(range(lo, hi + 1))
+            near_pages = [p for p in range(lo, hi + 1) if p in page_texts]
             matched_page, sim, label_corr = _best_page_match(
                 title, page_texts, toc_pages, near_pages, preferred_page=arabic_val, **match_kw
             )
-            if matched_page is None:
-                matched_page, sim, label_corr = _best_page_match(
-                    title, page_texts, toc_pages, all_pages, preferred_page=arabic_val, **match_kw
-                )
+            if matched_page is None or sim < 0.72:
+                needs_fallback = True
         elif roman_val is not None:
-            front_pages = list(range(1, min(page_count, max(30, roman_val + window)) + 1))
+            front_pages = [p for p in range(1, min(page_count, max(30, roman_val + window)) + 1) if p in page_texts]
             matched_page, sim, label_corr = _best_page_match(
                 title, page_texts, toc_pages, front_pages, preferred_page=roman_val, **match_kw
             )
+            if matched_page is None or sim < 0.72:
+                needs_fallback = True
         else:
-            matched_page, sim, label_corr = _best_page_match(
-                title, page_texts, toc_pages, all_pages, **match_kw
-            )
+            matched_page, sim, label_corr = None, 0.0, False
 
         prelim.append(
             {
@@ -367,6 +387,91 @@ def verify_anchors(
                 "page_label_corroborated": label_corr,
             }
         )
+
+    # Pass 2: expand to full book ONLY when an anchor lacks printed_page or misses/is weak in Pass 1
+    lazy_fallback_triggered = False
+    if needs_fallback and len(page_texts) < page_count:
+        lazy_fallback_triggered = True
+        _ensure_pages(all_pages)
+        chrome_positions, modal_body_size, toc_pages = _compute_stats()
+        prelim = []
+        for title, printed_raw, roman_val, arabic_val in parsed_anchors:
+            match_kw = {
+                "printed_raw": printed_raw,
+                "page_frags": page_frags,
+                "chrome_positions": chrome_positions,
+                "modal_body_size": modal_body_size,
+                "page_labels_map": page_labels_map,
+            }
+            if arabic_val is not None:
+                lo = max(1, arabic_val - window)
+                hi = min(page_count, arabic_val + window)
+                near_pages = list(range(lo, hi + 1))
+                matched_page, sim, label_corr = _best_page_match(
+                    title, page_texts, toc_pages, near_pages, preferred_page=arabic_val, **match_kw
+                )
+                if matched_page is None or sim < 0.72:
+                    all_page, all_sim, all_lc = _best_page_match(
+                        title, page_texts, toc_pages, all_pages, preferred_page=arabic_val, **match_kw
+                    )
+                    if all_page is not None and (matched_page is None or all_sim > sim):
+                        matched_page, sim, label_corr = all_page, all_sim, all_lc
+            elif roman_val is not None:
+                front_pages = list(range(1, min(page_count, max(30, roman_val + window)) + 1))
+                matched_page, sim, label_corr = _best_page_match(
+                    title, page_texts, toc_pages, front_pages, preferred_page=roman_val, **match_kw
+                )
+                if matched_page is None or sim < 0.72:
+                    all_page, all_sim, all_lc = _best_page_match(
+                        title, page_texts, toc_pages, all_pages, preferred_page=roman_val, **match_kw
+                    )
+                    if all_page is not None and (matched_page is None or all_sim > sim):
+                        matched_page, sim, label_corr = all_page, all_sim, all_lc
+            else:
+                matched_page, sim, label_corr = _best_page_match(
+                    title, page_texts, toc_pages, all_pages, **match_kw
+                )
+            prelim.append(
+                {
+                    "title": title,
+                    "printed_page": printed_raw,
+                    "roman_val": roman_val,
+                    "arabic_val": arabic_val,
+                    "matched_page": matched_page,
+                    "similarity": sim,
+                    "matched": matched_page is not None,
+                    "page_label_corroborated": label_corr,
+                }
+            )
+    elif needs_fallback:
+        # All pages were already extracted in Pass 1 (e.g. small book); run global fallback search
+        lazy_fallback_triggered = True
+        for idx, (title, printed_raw, roman_val, arabic_val) in enumerate(parsed_anchors):
+            if prelim[idx]["matched"] and prelim[idx]["similarity"] >= 0.72:
+                continue
+            match_kw = {
+                "printed_raw": printed_raw,
+                "page_frags": page_frags,
+                "chrome_positions": chrome_positions,
+                "modal_body_size": modal_body_size,
+                "page_labels_map": page_labels_map,
+            }
+            if arabic_val is not None:
+                mp, sim, lc = _best_page_match(
+                    title, page_texts, toc_pages, all_pages, preferred_page=arabic_val, **match_kw
+                )
+                if mp is not None and (not prelim[idx]["matched"] or sim > prelim[idx]["similarity"]):
+                    prelim[idx].update({"matched_page": mp, "similarity": sim, "matched": True, "page_label_corroborated": lc})
+            elif roman_val is not None:
+                mp, sim, lc = _best_page_match(
+                    title, page_texts, toc_pages, all_pages, preferred_page=roman_val, **match_kw
+                )
+                if mp is not None and (not prelim[idx]["matched"] or sim > prelim[idx]["similarity"]):
+                    prelim[idx].update({"matched_page": mp, "similarity": sim, "matched": True, "page_label_corroborated": lc})
+            else:
+                mp, sim, lc = _best_page_match(title, page_texts, toc_pages, all_pages, **match_kw)
+                if mp is not None:
+                    prelim[idx].update({"matched_page": mp, "similarity": sim, "matched": True, "page_label_corroborated": lc})
 
     segments: list[dict[str, Any]] = []
     anomalies: list[str] = []
@@ -564,6 +669,8 @@ def verify_anchors(
         "anchors_matched": anchors_matched,
         "verified_rate": verified_rate,
         "monotonic_rate": monotonic_rate,
+        "pages_extracted": len(page_texts),
+        "lazy_fallback_triggered": lazy_fallback_triggered,
         "segments": segments,
         "anchor_results": anchor_results,
         "anomalies": anomalies,
@@ -585,8 +692,11 @@ def _identify_outline_toc_pages(
     toc_pages: set[int] = set()
     far_margin = max(3, int(local_window))
 
-    # Precompute distinct normalized entries with their expected pages & token sets
-    distinct_entries: list[tuple[str, int, set[str]]] = []
+    # Precompute distinct normalized entries + inverted token index + covering 4-gram
+    # substring index for O(page_tokens + page_4grams) exact parity with _line_similarity.
+    distinct_entries: list[tuple[str, int, int, str]] = []
+    token_to_entries: dict[str, list[int]] = {}
+    substr_4gram_to_entries: dict[str, list[int]] = {}
     seen_folds: set[str] = set()
     for entry in entries:
         ct = clean_title(str(entry.get("title", "")))
@@ -597,8 +707,23 @@ def _identify_outline_toc_pages(
             continue
         seen_folds.add(fold)
         toks = set(_normalize_match_tokens(ct))
-        if toks:
-            distinct_entries.append((ct, int(entry.get("page", 1)), toks))
+        e_idx = len(distinct_entries)
+        min_hits = max(1, int(math.ceil(0.6 * len(toks)))) if toks else 10**9
+        distinct_entries.append((ct, int(entry.get("page", 1)), min_hits, fold))
+        for tok in toks:
+            token_to_entries.setdefault(tok, []).append(e_idx)
+        q_len = len(fold)
+        if q_len >= 4:
+            # Any substring of `fold` of length >= m = max(4, ceil(0.55 * q_len))
+            # (and `fold` itself as a substring of a longer line) MUST contain at least
+            # one of these greedy covering 4-grams.
+            min_sub = max(4, int(math.ceil(0.55 * q_len)))
+            p = 0
+            max_p = q_len - min_sub
+            while p <= max_p:
+                j = min(q_len - 4, p + min_sub - 4)
+                substr_4gram_to_entries.setdefault(fold[j : j + 4], []).append(e_idx)
+                p = j + 1
 
     for pnum, lines in page_texts.items():
         if any(_TOC_HEADER_RE.match(ln) for ln in lines[:4]):
@@ -611,14 +736,49 @@ def _identify_outline_toc_pages(
         if len(distinct_entries) >= 3 and len(lines) >= 3:
             top_lines = lines[:40]
             page_tokens: set[str] = set()
+            page_4grams: set[str] = set()
+            folded_non_leader: list[str] = []
             for ln in top_lines:
                 page_tokens.update(_normalize_match_tokens(ln))
+                if not _DOT_LEADER_RE.search(ln):
+                    cf = strip_vietnamese_diacritics(clean_title(ln))
+                    if len(cf) >= 4:
+                        folded_non_leader.append(cf)
+                        for k in range(len(cf) - 3):
+                            page_4grams.add(cf[k : k + 4])
+            hit_counts: Counter[int] = Counter()
+            for tok in page_tokens:
+                idx_list = token_to_entries.get(tok)
+                if idx_list:
+                    hit_counts.update(idx_list)
+            candidate_ids: set[int] = {
+                e_idx for e_idx, cnt in hit_counts.items() if cnt >= distinct_entries[e_idx][2]
+            }
+            if folded_non_leader:
+                substr_candidates: set[int] = set()
+                for g in page_4grams:
+                    idx_list = substr_4gram_to_entries.get(g)
+                    if not idx_list:
+                        continue
+                    for e_idx in idx_list:
+                        if e_idx not in candidate_ids and e_idx not in substr_candidates:
+                            substr_candidates.add(e_idx)
+                for e_idx in substr_candidates:
+                    _atitle, exp_pg, _min_hits, q_fold = distinct_entries[e_idx]
+                    if abs(exp_pg - pnum) <= far_margin:
+                        continue
+                    q_len = len(q_fold)
+                    for cf in folded_non_leader:
+                        c_len = len(cf)
+                        shorter = q_len if q_len < c_len else c_len
+                        longer = c_len if q_len < c_len else q_len
+                        if shorter >= 4 and shorter / longer >= 0.55 and (q_fold in cf or cf in q_fold):
+                            candidate_ids.add(e_idx)
+                            break
             matched_far = 0
-            for atitle, exp_pg, a_toks in distinct_entries:
+            for e_idx in candidate_ids:
+                atitle, exp_pg, _min_hits, _q_fold = distinct_entries[e_idx]
                 if abs(exp_pg - pnum) <= far_margin:
-                    continue
-                # Fast token overlap prefilter before full _line_similarity scan
-                if len(a_toks & page_tokens) < max(1, int(math.ceil(0.6 * len(a_toks)))):
                     continue
                 if any(_line_similarity(atitle, ln) >= 0.80 for ln in top_lines):
                     matched_far += 1

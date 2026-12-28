@@ -3076,8 +3076,124 @@ class TestV130TransientLockResilienceApplyAndJson:
         assert list(tmp_path.glob("*.tmp.*")) == []
 
 
+class TestV140CliLazyVerifyAnchors:
+    """T012 (US2 / FR-006, FR-007, FR-015)."""
+
+    def test_verify_anchors_cli_emits_lazy_metrics_and_outline_parity(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "cli_lazy_80p.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 5):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 100), f"Bìa và phụ đầu {i}", fontsize=12)
+        headings = {
+            1: "Chương 1: Mở đầu quy trình",
+            35: "Chương 2: Phân tích thực nghiệm",
+            70: "Chương 3: Đánh giá tổng hợp",
+        }
+        for pr in range(1, 77):
+            pg = doc.new_page(width=595, height=842)
+            if pr in headings:
+                _insert_vn_text(pg, (72, 100), headings[pr], fontsize=16, bold=True)
+            _insert_vn_text(pg, (72, 150), f"Thân bài trang in {pr}", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        anchors_file = tmp_path / "anchors.json"
+        calib_file = tmp_path / "calib.json"
+        anchors_file.write_text(
+            json.dumps(
+                [
+                    {"title": "Chương 1: Mở đầu quy trình", "printed_page": "1"},
+                    {"title": "Chương 2: Phân tích thực nghiệm", "printed_page": "35"},
+                    {"title": "Chương 3: Đánh giá tổng hợp", "printed_page": "70"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        p_anc = _run_cli(
+            "verify-anchors",
+            "--pdf", str(pdf_path),
+            "--anchors", str(anchors_file),
+            "--window", "5",
+            "--out", str(calib_file),
+        )
+        assert p_anc.returncode == 0, p_anc.stderr + p_anc.stdout
+        stdout_anc = json.loads(p_anc.stdout)
+        calib = json.loads(calib_file.read_text(encoding="utf-8"))
+        assert calib["lazy_fallback_triggered"] is False
+        assert 0 < calib["pages_extracted"] < 80
+        assert stdout_anc["lazy_fallback_triggered"] is False
+        assert stdout_anc["pages_extracted"] == calib["pages_extracted"]
+
+        outline_file = tmp_path / "outline.json"
+        ver_file = tmp_path / "outline_verify.json"
+        outline_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_path),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [
+                        {"level": 1, "title": "Chương 1: Mở đầu quy trình", "page": 5},
+                        {"level": 1, "title": "Chương 2: Phân tích thực nghiệm", "page": 39},
+                        {"level": 1, "title": "Chương 3: Đánh giá tổng hợp", "page": 74},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        p_out = _run_cli(
+            "verify-anchors",
+            "--pdf", str(pdf_path),
+            "--outline", str(outline_file),
+            "--out", str(ver_file),
+        )
+        assert p_out.returncode == 0, p_out.stderr + p_out.stdout
+        stdout_out = json.loads(p_out.stdout)
+        assert stdout_out["mode"] == "outline"
+        assert stdout_out["exact_count"] == 3
+        assert stdout_out["verified_rate"] == 1.0
 
 
+class TestV140CliProbeOcrLayeredEcho:
+    """T017 (US3 / FR-009, FR-015)."""
 
+    def test_probe_cli_stdout_echoes_ocr_layered_and_producer(self, tmp_path: Path) -> None:
+        from conftest import _insert_vn_text
 
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 112), False)
+        pix.set_rect(pix.irect, (250, 250, 250))
+        img_png = pix.tobytes("png")
+
+        ocr_pdf = tmp_path / "cli_ocr_layered.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 5):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=img_png, keep_proportion=False)
+            _insert_vn_text(pg, (72, 180), f"Nội dung chương {i} có lớp chữ nhận dạng ẩn.", fontsize=12)
+        doc.set_metadata({"producer": "ABBYY FineReader 15"})
+        doc.save(str(ocr_pdf))
+        doc.close()
+
+        out_json = tmp_path / "probe_ocr.json"
+        proc = _run_cli("probe", "--pdf", str(ocr_pdf), "--out", str(out_json))
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        stdout_obj = json.loads(proc.stdout)
+        manifest = json.loads(out_json.read_text(encoding="utf-8"))
+
+        assert stdout_obj["ocr_verification_required"] is True
+        assert stdout_obj["one_shot_eligible"] is False
+        assert stdout_obj["text_health"]["is_ocr_layered"] is True
+        assert stdout_obj["text_health"]["pdf_producer"] == "ABBYY FineReader 15"
+        assert manifest["ocr_verification_required"] is True
+        assert manifest["text_health"]["is_ocr_layered"] is True
+        assert manifest["text_health"]["pdf_producer"] == "ABBYY FineReader 15"
 

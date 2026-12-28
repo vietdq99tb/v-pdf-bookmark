@@ -7,6 +7,7 @@ ExistingTocAudit, SignatureAudit, and EncryptionAudit per data-model.md.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import math
 import re
 import statistics
@@ -19,10 +20,12 @@ import pymupdf
 
 from _toc_sanitizer import is_non_default_bookmark_color, normalize_levels_stack
 from _vn_encoding import (
+    TEXT_DICT_NO_IMAGES_FLAGS,
     assess_text_layer_health,
     clean_title,
     decode_span_text,
     extract_page_decoded_text,
+    needs_gap_space,
     normalize_nfc,
     strip_vietnamese_diacritics,
     vietnamese_sort_key,
@@ -397,16 +400,27 @@ _TOC_NUMBERED_STRUCTURAL_RE = re.compile(
     r"^\s*(?:(?:chương|chapter|phần|part|mục|tiểu\s+mục|section|subsection|điều|article|bài|phụ\s+lục|appendix)\s+(?:[ivxlcdm]+|\d+)|\d+(?:\.\d+)*[\s.):\-])",
     re.IGNORECASE,
 )
+_EXEMPT_LARGE_GAP_HEADING_RE = re.compile(
+    r"^\s*(?:(?:[ivxlcdm]+|\d+)\.\s*)?(?:bảng\s+tra\b|chỉ\s+mục\b|index\b|tài\s+liệu\s+tham\s+khảo\b|references\b|bibliography\b|danh\s+mục\s+(?:hình|bảng|từ\s+viết\s+tắt|ký\s+hiệu|chữ\s+viết\s+tắt)\b|list\s+of\s+(?:figures|tables)\b|chuẩn\s+bị\s+phổ\b|phổ\s+(?:hấp\s+thụ|hồng\s+ngoại|đối\s+chiếu)\b)",
+    re.IGNORECASE,
+)
 
 
 def _detect_outline_ordering(
     sibling_groups: dict[tuple[int, int], list[tuple[str, int, bool]]],
     sibling_backward_count: int,
+    total_non_monotonic: int | None = None,
 ) -> str:
     """Detect intentional Vietnamese A-Z index outlines via Signal 1 (letter-group headers)
     or Signal 2 (multi-entry non-numbered sibling groups >= 5 with >= 2 backward jumps
     covering >= 50% of sibling_backward_count and >= 80% ascending Vietnamese sort order).
+
+    Monotonic trees with 0 total non-monotonic jumps ALWAYS return 'physical_page' (FR-012).
     """
+    eff_non_mono = sibling_backward_count if total_non_monotonic is None else total_non_monotonic
+    if eff_non_mono == 0:
+        return "physical_page"
+
     # Signal 1: explicit letter-group heading sequence (e.g., 'Vần A..Y' or 'A..Z')
     for grp in sibling_groups.values():
         letter_titles = [t for (t, _pg, _ok) in grp if _TOC_LETTER_GROUP_HEADING_RE.match(t)]
@@ -505,6 +519,9 @@ def _empty_audit_counts() -> dict[str, int]:
         "malformed_title_count": 0,
         "large_gap_count": 0,
         "large_gap_span_total": 0,
+        "exempt_gap_count": 0,
+        "non_exempt_gap_count": 0,
+        "non_exempt_gap_span_total": 0,
         "max_uncovered_gap": 0,
         "collapsed_parent_count": 0,
         "nonzero_zoom_count": 0,
@@ -588,6 +605,7 @@ def _analyze_existing_toc(
     prev_valid: tuple[int, int, str, int] | None = None
     parent_stack: list[tuple[int, int]] = []
     sibling_groups: dict[tuple[int, int], list[tuple[str, int, bool]]] = {}
+    titles_by_page: dict[int, list[str]] = {}
 
     for idx, item in enumerate(raw_toc_full):
         lvl = int(item[0])
@@ -606,6 +624,7 @@ def _analyze_existing_toc(
         parent_stack.append((lvl, idx))
         if is_valid_page:
             unique_pages.add(pg)
+            titles_by_page.setdefault(pg, []).append(nfc_title)
         else:
             invalid_pages += 1
             invalid_page_entries.append(
@@ -764,7 +783,12 @@ def _analyze_existing_toc(
         if is_non_default_bookmark_color(dest.get("color")):
             colored_count += 1
 
-    detected_ordering = _detect_outline_ordering(sibling_groups, sibling_backward_count)
+    total_non_monotonic = backward_jump_count + sibling_backward_count + child_before_parent_count
+    detected_ordering = _detect_outline_ordering(
+        sibling_groups,
+        sibling_backward_count,
+        total_non_monotonic=total_non_monotonic,
+    )
 
     if detected_ordering != "alphabetical" and (
         backward_jump_count > 0 or sibling_backward_count > 0 or child_before_parent_count > 0
@@ -803,14 +827,31 @@ def _analyze_existing_toc(
         uncovered_gaps = [g for g in all_gaps if g["span"] >= gap_threshold]
         uncovered_gaps.sort(key=lambda g: (-g["span"], g["start_page"]))
 
+    exempt_gaps: list[dict[str, int]] = []
+    non_exempt_gaps: list[dict[str, int]] = []
+    for g in uncovered_gaps:
+        if any(_EXEMPT_LARGE_GAP_HEADING_RE.match(t) for t in titles_by_page.get(g["start_page"], ())):
+            exempt_gaps.append(g)
+        else:
+            non_exempt_gaps.append(g)
+
     large_gap_count = len(uncovered_gaps)
     large_gap_span_total = sum(g["span"] for g in uncovered_gaps)
+    exempt_gap_count = len(exempt_gaps)
+    non_exempt_gap_count = len(non_exempt_gaps)
+    non_exempt_gap_span_total = sum(g["span"] for g in non_exempt_gaps)
+    non_exempt_max_gap = max((g["span"] for g in non_exempt_gaps), default=0)
+
     if large_gap_count > 0:
         single_gap_systemic_threshold = max(120, int(page_count * 0.35))
         is_systemic_gap = (
-            (page_count > 0 and (large_gap_span_total / page_count) >= 0.25)
-            or large_gap_count >= 3
-            or max_uncovered_gap >= single_gap_systemic_threshold
+            (page_count > 0 and (non_exempt_gap_span_total / page_count) >= 0.25)
+            or (
+                non_exempt_gap_count >= 3
+                and page_count > 0
+                and (non_exempt_gap_span_total / page_count) >= 0.20
+            )
+            or non_exempt_max_gap >= single_gap_systemic_threshold
         )
         if is_systemic_gap:
             flags_set.add("large_uncovered_gap")
@@ -838,6 +879,9 @@ def _analyze_existing_toc(
         "malformed_title_count": malformed_title_count,
         "large_gap_count": large_gap_count,
         "large_gap_span_total": large_gap_span_total,
+        "exempt_gap_count": exempt_gap_count,
+        "non_exempt_gap_count": non_exempt_gap_count,
+        "non_exempt_gap_span_total": non_exempt_gap_span_total,
         "max_uncovered_gap": max_uncovered_gap,
         "collapsed_parent_count": collapsed_parent_count,
         "nonzero_zoom_count": nonzero_zoom_count,
@@ -1019,11 +1063,15 @@ def inspect_existing_toc(
 
 def _extract_decoded_fragments(page: pymupdf.Page) -> list[dict[str, Any]]:
     """Extract line-level decoded text fragments with geometry, style metadata,
-    decorative-rule filtering (>36pt), 4pt bold-shadow deduplication (preserving
-    stacked Vietnamese diacritics & legacy spans), and inline sub/superscript merging (FR-011).
+    page-proportional decorative-rule filtering (max(36, 4.5% page_h), never dropping
+    whitespace-only spans), horizontal word-gap space synthesis, cross-gutter line
+    splitting, 4pt bold-shadow deduplication (preserving stacked Vietnamese diacritics
+    & legacy spans), and inline sub/superscript merging (FR-001..FR-003, FR-011).
     """
     raw_fragments: list[dict[str, Any]] = []
-    text_dict = page.get_text("dict")
+    page_h = float(page.rect.height)
+    deco_h_thresh = max(36.0, page_h * 0.045)
+    text_dict = page.get_text("dict", flags=TEXT_DICT_NO_IMAGES_FLAGS)
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
@@ -1032,28 +1080,84 @@ def _extract_decoded_fragments(page: pymupdf.Page) -> list[dict[str, Any]]:
             if not spans:
                 continue
             direction = line.get("dir", (1.0, 0.0))
+            dir_tuple = (float(direction[0]), float(direction[1]))
+            is_horiz = abs(dir_tuple[1]) <= 0.05
+            line_bbox = line.get("bbox", (0.0, 0.0, 0.0, 0.0))
+
+            if is_horiz and len(spans) > 1:
+                spans_ordered = [
+                    sp
+                    for _i, sp in sorted(
+                        enumerate(spans),
+                        key=lambda pair: (float((pair[1].get("bbox") or line_bbox)[0]), pair[0]),
+                    )
+                ]
+            else:
+                spans_ordered = list(spans)
+
             parts: list[str] = []
             sizes: list[float] = []
             bold_chars = 0
             total_chars = 0
             prev_sp_sig: tuple[str, float, float] | None = None
+            prev_nonws_x1: float | None = None
+            prev_nonws_size: float = 11.0
             line_x0 = float("inf")
             line_y0 = float("inf")
             line_x1 = float("-inf")
             line_y1 = float("-inf")
 
-            for sp in spans:
+            def _flush_fragment() -> None:
+                nonlocal parts, sizes, bold_chars, total_chars
+                nonlocal line_x0, line_y0, line_x1, line_y1
+                nonlocal prev_sp_sig, prev_nonws_x1, prev_nonws_size
+                merged = normalize_nfc("".join(parts)).strip()
+                if merged:
+                    fx0, fy0, fx1, fy1 = (
+                        (line_x0, line_y0, line_x1, line_y1)
+                        if line_x0 != float("inf")
+                        else (float(line_bbox[0]), float(line_bbox[1]), float(line_bbox[2]), float(line_bbox[3]))
+                    )
+                    raw_fragments.append(
+                        {
+                            "x0": fx0,
+                            "y0": fy0,
+                            "x1": fx1,
+                            "y1": fy1,
+                            "text": merged,
+                            "font_size": round(max(sizes) if sizes else 11.0, 2),
+                            "is_bold": bold_chars > 0 and bold_chars >= total_chars * 0.5,
+                            "dir": dir_tuple,
+                        }
+                    )
+                parts = []
+                sizes = []
+                bold_chars = 0
+                total_chars = 0
+                prev_sp_sig = None
+                prev_nonws_x1 = None
+                prev_nonws_size = 11.0
+                line_x0 = float("inf")
+                line_y0 = float("inf")
+                line_x1 = float("-inf")
+                line_y1 = float("-inf")
+
+            for sp in spans_ordered:
                 txt = decode_span_text(sp.get("text", ""), sp.get("font", ""))
                 if not txt:
                     continue
                 sp_stripped = txt.strip()
-                sp_bbox = sp.get("bbox") or line.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                sp_bbox = sp.get("bbox") or line_bbox
                 sp_x0, sp_y0, sp_x1, sp_y1 = (float(sp_bbox[0]), float(sp_bbox[1]), float(sp_bbox[2]), float(sp_bbox[3]))
                 sp_size = float(sp.get("size", 11.0))
                 sp_h = max(sp_y1 - sp_y0, sp_size)
 
-                # Skip giant decorative rule/brace glyphs (> 36pt tall & non-alnum or <= 2 non-alnum chars)
-                if sp_h > 36.0 and (not any(ch.isalnum() for ch in sp_stripped) or (len(sp_stripped) <= 2 and not sp_stripped.isalnum())):
+                # Never drop whitespace-only spans; scale decorative glyph height threshold to page height
+                if (
+                    sp_stripped
+                    and sp_h > deco_h_thresh
+                    and (not any(ch.isalnum() for ch in sp_stripped) or (len(sp_stripped) <= 2 and not sp_stripped.isalnum()))
+                ):
                     continue
 
                 # Span-level 4pt bold-shadow deduplication (len >= 2 + exact decoded NFC text protects stacked VN diacritics)
@@ -1067,40 +1171,37 @@ def _extract_decoded_fragments(page: pymupdf.Page) -> list[dict[str, Any]]:
                     bold_chars += len(sp_stripped)
                     continue
 
+                # Cross-gutter horizontal split on wide blank column gaps
+                if is_horiz and sp_stripped and prev_nonws_x1 is not None:
+                    gap_x = sp_x0 - prev_nonws_x1
+                    gutter_thresh = max(24.0, 1.65 * max(sp_size, prev_nonws_size))
+                    if gap_x >= gutter_thresh:
+                        _flush_fragment()
+
+                if is_horiz and sp_stripped and prev_nonws_x1 is not None and parts:
+                    if needs_gap_space(parts[-1], txt, sp_x0 - prev_nonws_x1, prev_nonws_size, sp_size):
+                        parts.append(" ")
+
                 if sp_stripped:
                     prev_sp_sig = (sp_stripped, sp_x0, sp_y0)
 
                 parts.append(txt)
-                n_ch = len(sp_stripped)
-                total_chars += n_ch
-                sizes.append(sp_size)
-                line_x0 = min(line_x0, sp_x0)
-                line_y0 = min(line_y0, sp_y0)
-                line_x1 = max(line_x1, sp_x1)
-                line_y1 = max(line_y1, sp_y1)
-                flags = int(sp.get("flags", 0))
-                font_low = str(sp.get("font", "")).lower()
-                if (flags & 16) or ("bold" in font_low) or ("bd" in font_low) or font_low.endswith("b"):
-                    bold_chars += n_ch
+                if sp_stripped:
+                    n_ch = len(sp_stripped)
+                    total_chars += n_ch
+                    sizes.append(sp_size)
+                    line_x0 = min(line_x0, sp_x0)
+                    line_y0 = min(line_y0, sp_y0)
+                    line_x1 = max(line_x1, sp_x1)
+                    line_y1 = max(line_y1, sp_y1)
+                    prev_nonws_x1 = sp_x1
+                    prev_nonws_size = sp_size
+                    flags = int(sp.get("flags", 0))
+                    font_low = str(sp.get("font", "")).lower()
+                    if (flags & 16) or ("bold" in font_low) or ("bd" in font_low) or font_low.endswith("b"):
+                        bold_chars += n_ch
 
-            merged = "".join(parts).strip()
-            if not merged:
-                continue
-            bbox = line.get("bbox", (0.0, 0.0, 0.0, 0.0))
-            if line_x0 == float("inf"):
-                line_x0, line_y0, line_x1, line_y1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
-            raw_fragments.append(
-                {
-                    "x0": line_x0,
-                    "y0": line_y0,
-                    "x1": line_x1,
-                    "y1": line_y1,
-                    "text": normalize_nfc(merged),
-                    "font_size": round(max(sizes) if sizes else 11.0, 2),
-                    "is_bold": bold_chars > 0 and bold_chars >= total_chars * 0.5,
-                    "dir": (float(direction[0]), float(direction[1])),
-                }
-            )
+            _flush_fragment()
 
     if len(raw_fragments) <= 1:
         return raw_fragments
@@ -1188,16 +1289,35 @@ def _extract_text_in_rect(page: pymupdf.Page, rect: pymupdf.Rect) -> str:
     """Extract decoded text overlapping a link annotation rectangle."""
     padded = pymupdf.Rect(rect.x0 - 2, rect.y0 - 2, rect.x1 + 2, rect.y1 + 2)
     parts: list[str] = []
-    text_dict = page.get_text("dict", clip=padded)
+    text_dict = page.get_text("dict", clip=padded, flags=TEXT_DICT_NO_IMAGES_FLAGS)
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
-            line_parts = [
-                decode_span_text(sp.get("text", ""), sp.get("font", ""))
-                for sp in line.get("spans", [])
-            ]
-            line_str = "".join(line_parts).strip()
+            direction = line.get("dir", (1.0, 0.0))
+            is_horiz = abs(float(direction[1])) <= 0.05
+            line_parts: list[str] = []
+            prev_x1: float | None = None
+            prev_size: float = 0.0
+            for sp in line.get("spans", []):
+                decoded = decode_span_text(sp.get("text", ""), sp.get("font", ""))
+                if not decoded:
+                    continue
+                sp_bbox = sp.get("bbox")
+                sp_size = float(sp.get("size", 11.0))
+                if (
+                    is_horiz
+                    and prev_x1 is not None
+                    and sp_bbox is not None
+                    and line_parts
+                    and needs_gap_space(line_parts[-1], decoded, float(sp_bbox[0]) - prev_x1, prev_size, sp_size)
+                ):
+                    line_parts.append(" ")
+                line_parts.append(decoded)
+                if sp_bbox is not None and decoded.strip():
+                    prev_x1 = float(sp_bbox[2])
+                    prev_size = sp_size
+            line_str = normalize_nfc("".join(line_parts)).strip()
             if line_str:
                 parts.append(line_str)
     return clean_title(" ".join(parts))
@@ -1363,28 +1483,77 @@ def _split_column_fragments(
     fragments: list[dict[str, Any]],
     page_width: float,
 ) -> list[list[dict[str, Any]]]:
-    """Detect 2-column layout and return column buckets ordered left-to-right."""
+    """Detect 2-column layout via dynamic vertical gutter scan in [0.32W..0.68W]
+    and reject 1-column right-aligned page-number layouts (right_page_token_ratio >= 0.70).
+    """
     if len(fragments) < 6 or page_width <= 0:
         return [fragments]
 
-    mid = page_width * 0.5
-    # Exclude full-width header/footer lines when detecting column split
+    # Exclude full-width header lines when detecting column split
     body_frags = [f for f in fragments if not _TOC_HEADER_RE.match(f["text"])]
-    left = [f for f in body_frags if f["x1"] <= mid + 8]
-    right = [f for f in body_frags if f["x0"] >= mid - 8]
-    spanning = [f for f in body_frags if f["x0"] < mid - 12 and f["x1"] > mid + 12]
+    if len(body_frags) < 6:
+        return [fragments]
 
-    # Need clear left and right groups and very few spanning lines
-    if len(left) >= 3 and len(right) >= 3 and len(spanning) <= max(1, int(0.15 * len(body_frags))):
-        # Ensure left and right have overlapping Y ranges (true side-by-side columns)
-        l_ys = [f["y0"] for f in left]
-        r_ys = [f["y0"] for f in right]
+    lo_x = page_width * 0.32
+    hi_x = page_width * 0.68
+    center_x = page_width * 0.50
+    max_span = max(1, int(0.15 * len(body_frags)))
+
+    # Build candidate gutter positions: 2% width grid + midpoints of horizontal fragment gaps in [0.32W..0.68W]
+    cand_xs: set[float] = {round(page_width * (0.32 + 0.02 * k), 2) for k in range(19)}
+    x1s = sorted({float(f["x1"]) for f in body_frags if lo_x * 0.5 <= float(f["x1"]) <= hi_x})
+    x0s = sorted({float(f["x0"]) for f in body_frags if lo_x <= float(f["x0"]) <= min(page_width, hi_x * 1.25)})
+    for e_x in x1s:
+        for s_x in x0s:
+            if s_x > e_x + 4.0:
+                gx = round((e_x + s_x) * 0.5, 2)
+                if lo_x <= gx <= hi_x:
+                    cand_xs.add(gx)
+                break
+
+    best_score: tuple[int, int, float] | None = None
+    best_split: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+
+    for gx in sorted(cand_xs):
+        left = [f for f in body_frags if float(f["x1"]) <= gx + 8.0]
+        left_ids = {id(f) for f in left}
+        right = [f for f in body_frags if float(f["x0"]) >= gx - 8.0 and id(f) not in left_ids]
+        spanning = [f for f in body_frags if float(f["x0"]) < gx - 10.0 and float(f["x1"]) > gx + 10.0]
+
+        if len(left) < 3 or len(right) < 3 or len(spanning) > max_span:
+            continue
+
+        l_ys = [float(f["y0"]) for f in left]
+        r_ys = [float(f["y0"]) for f in right]
         overlap_lo = max(min(l_ys), min(r_ys))
         overlap_hi = min(max(l_ys), max(r_ys))
-        if overlap_hi > overlap_lo + 10:
-            return [left, right]
+        if overlap_hi <= overlap_lo + 10.0:
+            continue
 
-    return [fragments]
+        # Reject 1-column right-aligned page-number rails AND within-column title->folio gaps
+        right_page_token_ratio = (
+            sum(1 for f in right if _PAGE_TOKEN_RE.match(f["text"].strip())) / len(right)
+        )
+        min_r_x0 = min(float(f["x0"]) for f in right)
+        imm_right = [f for f in right if float(f["x0"]) <= min_r_x0 + page_width * 0.12]
+        imm_right_page_ratio = (
+            sum(1 for f in imm_right if _PAGE_TOKEN_RE.match(f["text"].strip())) / len(imm_right)
+            if imm_right
+            else 0.0
+        )
+        if right_page_token_ratio >= 0.70 or imm_right_page_ratio >= 0.70:
+            continue
+
+        score = (len(spanning), -min(len(left), len(right)), abs(gx - center_x))
+        if best_score is None or score < best_score:
+            best_score = score
+            best_split = (left, right)
+
+    if best_split is None:
+        return [fragments]
+
+    left_best, right_best = best_split
+    return [left_best, right_best]
 
 
 def _parse_column_toc_lines(
@@ -1408,13 +1577,15 @@ def _parse_column_toc_lines(
     ]
     filtered.sort(key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
 
-    # Cluster into visual rows with matching baseline (within 4.5pt)
+    # Cluster into visual rows with font-scaled baseline tolerance
     rows: list[list[dict[str, Any]]] = []
     for frag in filtered:
-        if rows and abs(frag["y0"] - rows[-1][0]["y0"]) <= 4.5:
-            rows[-1].append(frag)
-        else:
-            rows.append([frag])
+        if rows:
+            row_tol = max(4.5, min(float(frag["font_size"]), float(rows[-1][0]["font_size"])) * 0.28)
+            if abs(frag["y0"] - rows[-1][0]["y0"]) <= row_tol:
+                rows[-1].append(frag)
+                continue
+        rows.append([frag])
 
     # Detect right-aligned folio X rail across multi-fragment rows (FR-010)
     folio_x1s: list[float] = []
@@ -1517,14 +1688,15 @@ def _parse_column_toc_lines(
     pending_buf: list[dict[str, Any]] = []
 
     for ln in raw_lines:
+        wrap_tol = max(28.0, float(ln["font_size"]) * 1.65)
         if ln["trailing_page"] is None:
             # Avoid accumulating excessively distant unrelated lines
-            if pending_buf and (ln["y0"] - pending_buf[-1]["y0"]) > 28.0:
+            if pending_buf and (ln["y0"] - pending_buf[-1]["y0"]) > wrap_tol:
                 stitched.extend(pending_buf)
                 pending_buf = []
             pending_buf.append(ln)
         else:
-            if pending_buf and (ln["y0"] - pending_buf[-1]["y0"]) <= 28.0:
+            if pending_buf and (ln["y0"] - pending_buf[-1]["y0"]) <= wrap_tol:
                 combined_text = " ".join([p["text"] for p in pending_buf] + ([ln["text"]] if ln["text"] else []))
                 first = pending_buf[0]
                 stitched.append(
@@ -1994,11 +2166,14 @@ def _detect_sliding_window_chrome(
             continue
         occ_list.sort(key=lambda pair: pair[0])
         pages_only = [p for p, _ in occ_list]
-        for pos, (pnum, f_idx) in enumerate(occ_list):
-            # 10-page sliding window (>= 3 occurrences within 10 consecutive pages)
-            in_10 = sum(1 for p in pages_only if abs(p - pnum) <= 9)
+        even_pages = [p for p in pages_only if (p & 1) == 0]
+        odd_pages = [p for p in pages_only if (p & 1) == 1]
+        for pnum, f_idx in occ_list:
+            # 10-page sliding window via bisect (>= 3 occurrences within [pnum-9, pnum+9])
+            in_10 = bisect_right(pages_only, pnum + 9) - bisect_left(pages_only, pnum - 9)
             # 14-page alternating parity window (recto/verso running headers)
-            in_14_parity = sum(1 for p in pages_only if abs(p - pnum) <= 13 and (p % 2 == pnum % 2))
+            parity_pages = even_pages if (pnum & 1) == 0 else odd_pages
+            in_14_parity = bisect_right(parity_pages, pnum + 13) - bisect_left(parity_pages, pnum - 13)
             if in_10 >= 3 or in_14_parity >= 3:
                 to_strip.add((pnum, f_idx))
                 stripped_patterns.add(key)
@@ -2463,6 +2638,7 @@ def build_probe_manifest(
             "existing_toc_review_required": existing_toc_review_required,
             "existing_toc_action": existing_toc_action,
             "full_visual_sweep_required": False,
+            "ocr_verification_required": bool(text_health.get("is_ocr_layered", False)),
             "one_shot_eligible": False,
             "recognition_chunk": recognition_chunk,
         }
@@ -2544,13 +2720,16 @@ def build_probe_manifest(
         else "follow_recommended_tier"
     )
 
-    # Strict 1-shot eligibility at probe time (NEVER true for body_headings/chunked/scanned)
+    ocr_verification_required = bool(text_health.get("is_ocr_layered", False))
+
+    # Strict 1-shot eligibility at probe time (NEVER true for body_headings/chunked/scanned/ocr_layered)
     one_shot_eligible = bool(
         recommended_tier in ("link_goto", "printed_toc")
         and chunk_plan is None
         and not signature_audit["has_signature"]
         and encryption_audit.get("can_modify", False)
         and existing_toc["status"] in ("empty", "broken")
+        and not ocr_verification_required
     )
 
     return {
@@ -2576,5 +2755,6 @@ def build_probe_manifest(
         "existing_toc_review_required": existing_toc_review_required,
         "existing_toc_action": existing_toc_action,
         "full_visual_sweep_required": full_visual_sweep_required,
+        "ocr_verification_required": ocr_verification_required,
         "one_shot_eligible": one_shot_eligible,
     }

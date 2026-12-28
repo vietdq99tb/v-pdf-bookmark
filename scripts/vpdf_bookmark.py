@@ -573,6 +573,7 @@ def _handle_probe(args: argparse.Namespace) -> int:
             "existing_toc_review_required": manifest["existing_toc_review_required"],
             "existing_toc_action": manifest["existing_toc_action"],
             "full_visual_sweep_required": manifest["full_visual_sweep_required"],
+            "ocr_verification_required": manifest["ocr_verification_required"],
             "one_shot_eligible": manifest["one_shot_eligible"],
             "page_count": manifest["page_count"],
             "signature_audit": manifest["signature_audit"],
@@ -587,6 +588,8 @@ def _handle_probe(args: argparse.Namespace) -> int:
             },
             "text_health": {
                 "classification": manifest["text_health"]["classification"],
+                "is_ocr_layered": manifest["text_health"].get("is_ocr_layered", False),
+                "pdf_producer": manifest["text_health"].get("pdf_producer", ""),
             },
             "chunk_plan_count": len(chunk_plan),
         }
@@ -771,6 +774,8 @@ def _handle_verify_anchors(args: argparse.Namespace) -> int:
             "anchors_matched": calib["anchors_matched"],
             "verified_rate": calib["verified_rate"],
             "monotonic_rate": calib["monotonic_rate"],
+            "pages_extracted": calib["pages_extracted"],
+            "lazy_fallback_triggered": calib["lazy_fallback_triggered"],
             "segments": calib["segments"],
             "anomalies": calib["anomalies"],
         }

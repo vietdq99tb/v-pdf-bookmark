@@ -689,7 +689,7 @@ class TestSkillMdContract:
             )
 
         # 3. pyproject.toml version >= 1.2.0 & pymupdf sole core dependency
-        assert ('version = "1.2.0"' in pyproject_text) or ('version = "1.3.0"' in pyproject_text)
+        assert ('version = "1.2.0"' in pyproject_text) or ('version = "1.3.0"' in pyproject_text) or ('version = "1.4.0"' in pyproject_text)
         assert '"pymupdf>=1.24"' in pyproject_text
         assert "pillow" not in pyproject_text.lower()
 
@@ -742,7 +742,7 @@ class TestSkillMdContract:
         pdf-edge-cases.md, README.md/README.vi.md, and exact 13/13 runtime file sync via -LiteralPath.
         """
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert 'version = "1.3.0"' in pyproject_text
+        assert ('version = "1.3.0"' in pyproject_text) or ('version = "1.4.0"' in pyproject_text)
         assert '"pymupdf>=1.24"' in pyproject_text
         assert "pillow" not in pyproject_text.lower()
 
@@ -873,7 +873,124 @@ class TestSkillMdContract:
         )
         assert len(actual_files) == 13
 
+    def test_v140_packaging_schema_parity_and_documentation_contracts(
+        self, tmp_path: Path
+    ) -> None:
+        """T023 (US4 / FR-013, FR-014, FR-015, SC-007): Verify v1.4.0 pyproject.toml,
+        byte-for-byte outline-schema.json parity with 006 contract, SKILL.md, references,
+        bilingual READMEs, hygiene rules, and exact 13/13 runtime file sync.
+        """
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'version = "1.4.0"' in pyproject_text
+        assert '"pymupdf>=1.24"' in pyproject_text
+        assert "pillow" not in pyproject_text.lower()
 
+        # Byte-for-byte parity with specs/006-qa-tc04-v140-upgrades/contracts/outline-schema.json
+        ref_schema_bytes = (REPO_ROOT / "references" / "outline-schema.json").read_bytes()
+        assert not ref_schema_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in ref_schema_bytes
+        v140_contract_schema = (
+            REPO_ROOT / "specs" / "006-qa-tc04-v140-upgrades" / "contracts" / "outline-schema.json"
+        )
+        if v140_contract_schema.is_file():
+            assert ref_schema_bytes == v140_contract_schema.read_bytes()
 
+        # SKILL.md v1.4.0 additions & hygiene
+        skill_bytes = SKILL_MD.read_bytes()
+        assert not skill_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in skill_bytes
+        skill_text = skill_bytes.decode("utf-8")
+        assert "import fitz" not in skill_text
+        assert "python3 " not in skill_text
+        for token in (
+            "is_ocr_layered",
+            "ocr_verification_required",
+            "one_shot_eligible",
+            "verify-anchors",
+            "--outline",
+            "TEXT_PRESERVE_IMAGES",
+            "localized_large_gap",
+            "physical_page",
+            "Bảng tra cứu",
+        ):
+            assert token in skill_text, f"SKILL.md missing v1.4.0 contract token: {token}"
 
+        # references/pdf-edge-cases.md v1.4.0 additions
+        edge_path = REPO_ROOT / "references" / "pdf-edge-cases.md"
+        edge_bytes = edge_path.read_bytes()
+        assert not edge_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in edge_bytes
+        edge_text = edge_bytes.decode("utf-8")
+        for token in (
+            "is_ocr_layered",
+            "pdf_producer",
+            "ocr_verification_required",
+            "4,5%",
+            "0.32W",
+            "0.68W",
+            "TEXT_PRESERVE_IMAGES",
+            "exempt_gap_count",
+            "20%",
+            "physical_page",
+        ):
+            assert token in edge_text, f"references/pdf-edge-cases.md missing v1.4.0 token: {token}"
+
+        # references/vietnamese-patterns.md v1.4.0 additions
+        patterns_bytes = VN_PATTERNS_MD.read_bytes()
+        assert not patterns_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in patterns_bytes
+        patterns_text = patterns_bytes.decode("utf-8")
+        for token in ("exempt_gap_count", "Bảng tra cứu", "physical_page", "Vần A"):
+            assert token in patterns_text, f"references/vietnamese-patterns.md missing v1.4.0 token: {token}"
+
+        # Bilingual README.md and README.vi.md updated to v1.4.0 with all 7 CLI subcommands
+        for readme_name in ("README.md", "README.vi.md"):
+            rb = (REPO_ROOT / readme_name).read_bytes()
+            assert not rb.startswith(b"\xef\xbb\xbf"), f"{readme_name} must not have BOM"
+            assert b"\r\n" not in rb, f"{readme_name} must use LF"
+            rt = rb.decode("utf-8")
+            assert "1.4.0" in rt, f"{readme_name} missing version 1.4.0"
+            for qa_id in ("QA-018", "QA-023"):
+                assert qa_id in rt, f"{readme_name} missing {qa_id}"
+            for subcmd in (
+                "probe",
+                "inspect-toc",
+                "render-pages",
+                "verify-anchors",
+                "stitch-chunks",
+                "sort-outline",
+                "apply",
+            ):
+                assert f"`{subcmd}`" in rt, f"{readme_name} missing CLI subcommand `{subcmd}`"
+
+        # Exact 13/13 runtime file sync via scripts/install.ps1 -LiteralPath
+        ps_exe = _find_powershell()
+        target_dir = tmp_path / "Đóng gói [Skill v1.4.0]" / "v-pdf-bookmark"
+        proc = subprocess.run(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(INSTALL_PS1),
+                "-TargetDir",
+                str(target_dir),
+                "-Clean",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        receipt = json.loads(proc.stdout.strip())
+        assert receipt["status"] == "OK"
+        assert receipt["files_copied"] == 13
+        actual_files = sorted(
+            str(p.relative_to(target_dir)).replace("\\", "/")
+            for p in target_dir.rglob("*")
+            if p.is_file()
+        )
+        assert len(actual_files) == 13
 

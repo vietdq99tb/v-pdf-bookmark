@@ -1748,5 +1748,438 @@ class TestV130OcrAtomicRetryAndStyledOutlineVerifyCompat:
         assert summary["verified_rate"] == 1.0
 
 
+class TestV140LazyAnchorsAndIndexedOutlineVerify:
+    """T011 (US2 / FR-005, FR-006, FR-007, FR-015, SC-003)."""
+
+    def test_verify_anchors_lazy_window_first_and_pass2_fallback(self, tmp_path: Path) -> None:
+        from conftest import _insert_vn_text
+        from _chunk_stitcher import verify_anchors
+
+        pdf_path = tmp_path / "lazy_anchors_140p.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 5):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 100), f"Trang đầu sách {i}", fontsize=12)
+
+        headings = {
+            1: "Chương 1: Khởi nguồn dược liệu",
+            55: "Chương 2: Phương pháp chiết xuất",
+            120: "Chương 3: Kiểm nghiệm chất lượng",
+        }
+        # Physical pages 5..140 => printed 1..136 (offset +4)
+        for printed in range(1, 137):
+            pg = doc.new_page(width=595, height=842)
+            if printed in headings:
+                _insert_vn_text(pg, (72, 100), headings[printed], fontsize=16, bold=True)
+            _insert_vn_text(pg, (72, 150), f"Nội dung thân bài trang in {printed}.", fontsize=11)
+            _insert_vn_text(pg, (290, 805), str(printed), fontsize=10)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        # Pass 1 fast path: 3 anchors match strongly inside window=10 -> pages_extracted << 140
+        anchors_near = [
+            {"title": "Chương 1: Khởi nguồn dược liệu", "printed_page": "1"},
+            {"title": "Chương 2: Phương pháp chiết xuất", "printed_page": "55"},
+            {"title": "Chương 3: Kiểm nghiệm chất lượng", "printed_page": "120"},
+        ]
+        with pymupdf.open(str(pdf_path)) as d:
+            calib_fast = verify_anchors(d, anchors_near, source_pdf=pdf_path, window=10)
+
+        assert calib_fast["anchors_matched"] == 3
+        assert calib_fast["verified_rate"] == 1.0
+        assert calib_fast["lazy_fallback_triggered"] is False
+        assert 0 < calib_fast["pages_extracted"] < 140
+        assert [a["matched_page"] for a in calib_fast["anchor_results"]] == [5, 59, 124]
+        assert calib_fast["segments"][0]["offset"] == 4
+
+        # Pass 2 fallback: anchor printed_page missing -> expands to full book and still matches!
+        anchors_missing_pr = [
+            {"title": "Chương 1: Khởi nguồn dược liệu", "printed_page": ""},
+            {"title": "Chương 2: Phương pháp chiết xuất", "printed_page": "55"},
+        ]
+        with pymupdf.open(str(pdf_path)) as d:
+            calib_fb1 = verify_anchors(d, anchors_missing_pr, source_pdf=pdf_path, window=5)
+        assert calib_fb1["lazy_fallback_triggered"] is True
+        assert calib_fb1["pages_extracted"] == 140
+        assert [a["matched_page"] for a in calib_fb1["anchor_results"]] == [5, 59]
+
+        # Pass 2 fallback: anchor shifted outside small window=1 (offset is +4 > window=1)
+        with pymupdf.open(str(pdf_path)) as d:
+            calib_fb2 = verify_anchors(d, anchors_near, source_pdf=pdf_path, window=1)
+        assert calib_fb2["lazy_fallback_triggered"] is True
+        assert calib_fb2["pages_extracted"] == 140
+        assert [a["matched_page"] for a in calib_fb2["anchor_results"]] == [5, 59, 124]
+
+    def test_zero_image_copy_speedup_smoke_on_heavy_image_pages(self, tmp_path: Path) -> None:
+        import time
+        from conftest import _insert_vn_text
+        from _vn_encoding import TEXT_DICT_NO_IMAGES_FLAGS
+
+        # Generate a noisy RGB image so JPEG/pixmap copy work is non-trivial
+        w, h = 900, 1200
+        samples = bytearray((i * 37 + (i >> 3) * 17) & 0xFF for i in range(w * h * 3))
+        pix = pymupdf.Pixmap(pymupdf.csRGB, w, h, bytes(samples), False)
+        img_bytes = pix.tobytes("jpeg", jpg_quality=85)
+
+        pdf_path = tmp_path / "heavy_noise_img.pdf"
+        doc = pymupdf.open()
+        for idx in range(1, 5):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=img_bytes, keep_proportion=False)
+            _insert_vn_text(pg, (72, 120), f"Chương {idx}: Kiểm tra tốc độ ảnh nền nặng", fontsize=16, bold=True)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        with pymupdf.open(str(pdf_path)) as d:
+            # Warmup
+            _ = d[0].get_text("dict", flags=TEXT_DICT_NO_IMAGES_FLAGS)
+            t0 = time.perf_counter()
+            texts_no_img = [
+                "".join(sp["text"] for b in pg.get_text("dict", flags=TEXT_DICT_NO_IMAGES_FLAGS)["blocks"] if b.get("type") == 0 for ln in b["lines"] for sp in ln["spans"])
+                for pg in d
+            ]
+            dt_no_img = time.perf_counter() - t0
+
+            t1 = time.perf_counter()
+            texts_with_img = [
+                "".join(sp["text"] for b in pg.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT)["blocks"] if b.get("type") == 0 for ln in b["lines"] for sp in ln["spans"])
+                for pg in d
+            ]
+            dt_with_img = time.perf_counter() - t1
+
+        assert texts_no_img == texts_with_img
+        assert dt_no_img < dt_with_img
+
+    def test_indexed_identify_outline_toc_pages_and_verify_outline_parity(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+        from _chunk_stitcher import _identify_outline_toc_pages, verify_outline_entries
+
+        # Synthetic 30-page book with explicit ToC header (p.1), dense leaderless ToC (p.2),
+        # and multi-heading body page (p.15) that MUST NOT be self-excluded.
+        page_texts: dict[int, list[str]] = {
+            1: ["MỤC LỤC", "Giới thiệu", "Phần I"],
+            2: [
+                "Chuyên luận cây Đinh lăng Việt Nam",
+                "Chuyên luận cây Bách bộ vùng núi cao",
+                "Chuyên luận cây Cam thảo dây ngọt",
+                "Chuyên luận cây Tam thất hoang dã",
+                "Chuyên luận cây Sâm Ngọc Linh quý",
+            ],
+            15: [
+                "Chuyên luận cây Đinh lăng Việt Nam",
+                "Chuyên luận cây Bách bộ vùng núi cao",
+                "Chuyên luận cây Cam thảo dây ngọt",
+            ],
+        }
+        entries = [
+            {"level": 1, "title": "Mục lục", "page": 1},
+            {"level": 1, "title": "Chuyên luận cây Đinh lăng Việt Nam", "page": 15},
+            {"level": 1, "title": "Chuyên luận cây Bách bộ vùng núi cao", "page": 15},
+            {"level": 1, "title": "Chuyên luận cây Cam thảo dây ngọt", "page": 15},
+            {"level": 1, "title": "Chuyên luận cây Tam thất hoang dã", "page": 22},
+            {"level": 1, "title": "Chuyên luận cây Sâm Ngọc Linh quý", "page": 28},
+        ]
+        toc_pages = _identify_outline_toc_pages(page_texts, entries, local_window=2)
+        assert toc_pages == {1, 2}
+        assert 15 not in toc_pages
+
+        # End-to-end verify_outline_entries parity
+        pdf_path = tmp_path / "indexed_outline_verify.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 31):
+            pg = doc.new_page(width=595, height=842)
+            if p in page_texts:
+                y = 100
+                for line in page_texts[p]:
+                    _insert_vn_text(pg, (72, y), line, fontsize=14, bold=True)
+                    y += 28
+            elif p == 22:
+                _insert_vn_text(pg, (72, 100), "Chuyên luận cây Tam thất hoang dã", fontsize=14, bold=True)
+            elif p == 28:
+                _insert_vn_text(pg, (72, 100), "Chuyên luận cây Sâm Ngọc Linh quý", fontsize=14, bold=True)
+            else:
+                _insert_vn_text(pg, (72, 100), f"Trang nội dung {p}", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_path),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "high",
+            "entries": entries,
+        }
+        with pymupdf.open(str(pdf_path)) as d:
+            rep = verify_outline_entries(d, outline_doc, source_pdf=pdf_path, local_window=2)
+        assert rep["entries_checked"] == 6
+        assert rep["exact_count"] == 6
+        assert rep["verified_rate"] == 1.0
+
+    def test_ocr_chunk_worker_caller_compatibility_with_v140_exports(
+        self, tmp_path: Path
+    ) -> None:
+        import ocr_chunk_worker
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "ocr_worker_compat.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 3):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 100), f"Chương {i}: Kiểm thử tương thích OCR", fontsize=16, bold=True)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        def _stub_ocr(_png: bytes, band: str, pnum: int):
+            if band == "top":
+                return [(f"Chương {pnum}: Kiểm thử tương thích OCR", 24.0, 40.0, 0.96)]
+            return [(str(pnum), 12.0, 10.0, 0.95)]
+
+        out_json = tmp_path / "ocr_chunk_out.json"
+        cache_dir = tmp_path / "ocr_cache"
+        chunk = ocr_chunk_worker.run_ocr_chunk(
+            pdf_path=pdf_path,
+            pages_spec="1-2",
+            out_path=out_json,
+            cache_dir=cache_dir,
+            ocr_fn=_stub_ocr,
+        )
+        assert out_json.is_file()
+        assert chunk["source_mode"] == "ocr_heading_bands"
+        assert len(chunk["candidates"]) >= 1
+
+    def test_verify_anchors_roman_pass2_full_book_fallback_both_branches(
+        self, tmp_path: Path
+    ) -> None:
+        """T032 (FR-006): Both Pass 2 branches of verify_anchors must fall back to all_pages
+        for unmatched Roman anchors located beyond front_pages."""
+        from conftest import _insert_vn_text
+        from _chunk_stitcher import verify_anchors
+
+        # Branch 1: large PDF (60p) so Pass 1 extracts < page_count; Roman anchor sits on p.45
+        # (> max(30, 2 + window=5) == 30).
+        pdf_large = tmp_path / "roman_fallback_branch1_60p.pdf"
+        doc1 = pymupdf.open()
+        for p in range(1, 61):
+            pg = doc1.new_page(width=595, height=842)
+            if p == 45:
+                _insert_vn_text(pg, (72, 100), "Lời nói đầu đặc biệt bản mở rộng", fontsize=16, bold=True)
+            elif p == 15:
+                _insert_vn_text(pg, (72, 100), "Chương 1: Khởi đầu nội dung", fontsize=16, bold=True)
+            else:
+                _insert_vn_text(pg, (72, 100), f"Trang nội dung {p}", fontsize=11)
+        doc1.save(str(pdf_large))
+        doc1.close()
+
+        anchors_b1 = [
+            {"title": "Lời nói đầu đặc biệt bản mở rộng", "printed_page": "ii"},
+            {"title": "Chương 1: Khởi đầu nội dung", "printed_page": "15"},
+        ]
+        with pymupdf.open(str(pdf_large)) as d1:
+            calib_b1 = verify_anchors(d1, anchors_b1, source_pdf=pdf_large, window=5)
+        assert calib_b1["lazy_fallback_triggered"] is True
+        assert calib_b1["pages_extracted"] == 60
+        assert calib_b1["anchors_matched"] == 2
+        assert calib_b1["anchor_results"][0]["matched_page"] == 45
+        assert calib_b1["anchor_results"][1]["matched_page"] == 15
+
+        # Branch 2: small PDF (40p) with window=15 so Pass 1 ALREADY extracts all 40 pages
+        # (arabic=25 with window=15 covers 1..40), while Roman front_pages is capped at 30.
+        # Roman anchor sits on p.38 (> 30) and must be recovered by Branch 2 all_pages fallback.
+        pdf_small = tmp_path / "roman_fallback_branch2_40p.pdf"
+        doc2 = pymupdf.open()
+        for p in range(1, 41):
+            pg = doc2.new_page(width=595, height=842)
+            if p == 38:
+                _insert_vn_text(pg, (72, 100), "Lời tựa cuối sách đặc biệt", fontsize=16, bold=True)
+            elif p == 25:
+                _insert_vn_text(pg, (72, 100), "Chương 2: Thân bài trung tâm", fontsize=16, bold=True)
+            else:
+                _insert_vn_text(pg, (72, 100), f"Nội dung trang {p}", fontsize=11)
+        doc2.save(str(pdf_small))
+        doc2.close()
+
+        anchors_b2 = [
+            {"title": "Lời tựa cuối sách đặc biệt", "printed_page": "ii"},
+            {"title": "Chương 2: Thân bài trung tâm", "printed_page": "25"},
+        ]
+        with pymupdf.open(str(pdf_small)) as d2:
+            calib_b2 = verify_anchors(d2, anchors_b2, source_pdf=pdf_small, window=15)
+        assert calib_b2["lazy_fallback_triggered"] is True
+        assert calib_b2["pages_extracted"] == 40
+        assert calib_b2["anchors_matched"] == 2
+        assert calib_b2["anchor_results"][0]["matched_page"] == 38
+        assert calib_b2["anchor_results"][1]["matched_page"] == 25
+
+    def test_identify_outline_toc_pages_substring_fast_path_parity(self) -> None:
+        """T033 (FR-007): Covering 4-gram index in _identify_outline_toc_pages must match
+        brute-force _line_similarity substring matching for glued, truncated, and non-token lines
+        without self-excluding multi-heading body pages."""
+        from _chunk_stitcher import (
+            _DOT_LEADER_RE,
+            _TOC_HEADER_RE,
+            _identify_outline_toc_pages,
+            _line_similarity,
+        )
+        from _vn_encoding import clean_title, strip_vietnamese_diacritics
+
+        def _bruteforce_toc_pages(page_texts, entries, local_window=2):
+            far_margin = max(3, int(local_window))
+            distinct = []
+            seen = set()
+            for entry in entries:
+                ct = clean_title(str(entry.get("title", "")))
+                if len(ct) < 4:
+                    continue
+                f = strip_vietnamese_diacritics(ct)
+                if not f or f in seen:
+                    continue
+                seen.add(f)
+                distinct.append((ct, int(entry.get("page", 1))))
+            out = set()
+            for pnum, lines in page_texts.items():
+                if any(_TOC_HEADER_RE.match(ln) for ln in lines[:4]):
+                    out.add(pnum)
+                    continue
+                if len(lines) >= 4 and sum(1 for ln in lines if _DOT_LEADER_RE.search(ln)) >= 3:
+                    out.add(pnum)
+                    continue
+                if len(distinct) >= 3 and len(lines) >= 3:
+                    top_lines = lines[:40]
+                    matched_far = 0
+                    for atitle, exp_pg in distinct:
+                        if abs(exp_pg - pnum) <= far_margin:
+                            continue
+                        if any(_line_similarity(atitle, ln) >= 0.80 for ln in top_lines):
+                            matched_far += 1
+                            if matched_far >= 3:
+                                out.add(pnum)
+                                break
+            return out
+
+        entries = [
+            {"level": 1, "title": "Kiến trúc", "page": 15},
+            {"level": 1, "title": "Phân tích", "page": 22},
+            {"level": 1, "title": "Định lượng", "page": 29},
+            {"level": 1, "title": "Tổng quan", "page": 35},
+        ]
+        page_texts = {
+            # Page 1: zero/low token overlap — glued edges + truncated line, ALL score 1.0 via substring
+            1: [
+                "xKien trucy",      # q_fold in c_fold (9/11 >= 0.55), 0 token overlap
+                "Phan tic",         # c_fold in q_fold (8/9 >= 0.55), 1/2 < 0.6 token overlap
+                "aDinh luong2",     # q_fold in c_fold (10/12 >= 0.55), 0 token overlap
+                "Chú thích khác",
+            ],
+            # Page 2: only 2 matches (should NOT be marked as ToC)
+            2: [
+                "xKien trucy",
+                "Phan tic",
+                "Một dòng không liên quan",
+            ],
+            # Page 3: dot-leader line does NOT count toward substring matches
+            3: [
+                "xKien trucy ...... 15",
+                "Phan tic",
+                "aDinh luong2",
+                "Trang bình thường",
+            ],
+            # Page 15: near body page for "Kiến trúc" (must NOT self-exclude)
+            15: [
+                "xKien trucy",
+                "Phan tic",
+                "aDinh luong2",
+            ],
+        }
+        expected = _bruteforce_toc_pages(page_texts, entries, local_window=2)
+        actual = _identify_outline_toc_pages(page_texts, entries, local_window=2)
+        assert expected == {1}
+        assert actual == expected
+        assert 2 not in actual
+        assert 3 not in actual
+        assert 15 not in actual
+
+        # Also cover a 4-token-zero/symbol-only line set
+        sym_entries = [
+            {"level": 1, "title": "####", "page": 10},
+            {"level": 1, "title": "====", "page": 12},
+            {"level": 1, "title": "++++", "page": 14},
+        ]
+        sym_pages = {1: ["####", "====", "++++", "note"]}
+        assert _identify_outline_toc_pages(sym_pages, sym_entries) == _bruteforce_toc_pages(sym_pages, sym_entries) == {1}
+
+    def test_verify_anchors_pass2_branch1_weak_decoy_recovers_outside_window(
+        self, tmp_path: Path
+    ) -> None:
+        """T034 (FR-006): In Pass 2 Branch 1 (len(page_texts) < page_count), weak decoy hits
+        (0.55 <= sim < 0.72) inside Pass 1's window must still fall back to all_pages so both
+        Arabic and Roman anchors recover their true sim >= 0.72 headings outside the window."""
+        from conftest import _insert_vn_text
+        from _chunk_stitcher import _best_page_match, verify_anchors
+        from _pdf_probe import _extract_decoded_fragments
+
+        ar_title = "Chương 1: Phân tích hệ thống dữ liệu"
+        ar_decoy = "Chương 1: Phân tích hệ thống (Lê Minh)"
+        ro_title = "Lời nói đầu về phương pháp nghiên cứu"
+        ro_decoy = "Lời nói đầu về phương pháp (Trần Văn B)"
+
+        pdf_path = tmp_path / "pass2_branch1_weak_decoy_60p.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 61):
+            pg = doc.new_page(width=595, height=842)
+            if p == 2:
+                _insert_vn_text(pg, (72, 100), ro_decoy, fontsize=11)
+            elif p == 15:
+                _insert_vn_text(pg, (72, 100), ar_decoy, fontsize=11)
+            elif p == 48:
+                _insert_vn_text(pg, (72, 100), ar_title, fontsize=16, bold=True)
+            elif p == 52:
+                _insert_vn_text(pg, (72, 100), ro_title, fontsize=16, bold=True)
+            else:
+                _insert_vn_text(pg, (72, 100), f"Nội dung trang {p}", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        anchors = [
+            {"title": ro_title, "printed_page": "ii"},
+            {"title": ar_title, "printed_page": "15"},
+        ]
+        with pymupdf.open(str(pdf_path)) as d:
+            # Confirm decoys genuinely land in 0.55 <= sim < 0.72 inside Pass 1's window
+            frags_ro = _extract_decoded_fragments(d[1])
+            frags_ar = _extract_decoded_fragments(d[14])
+            mp_ro, sim_ro, _ = _best_page_match(
+                ro_title,
+                {2: [f["text"] for f in frags_ro]},
+                set(),
+                [2],
+                preferred_page=2,
+                page_frags={2: (842.0, frags_ro)},
+                modal_body_size=11.0,
+            )
+            mp_ar, sim_ar, _ = _best_page_match(
+                ar_title,
+                {15: [f["text"] for f in frags_ar]},
+                set(),
+                [15],
+                preferred_page=15,
+                page_frags={15: (842.0, frags_ar)},
+                modal_body_size=11.0,
+            )
+            assert mp_ro == 2 and 0.55 <= sim_ro < 0.72
+            assert mp_ar == 15 and 0.55 <= sim_ar < 0.72
+
+            calib = verify_anchors(d, anchors, source_pdf=pdf_path, window=5)
+
+        assert calib["lazy_fallback_triggered"] is True
+        assert calib["pages_extracted"] == 60
+        assert calib["anchors_matched"] == 2
+        ro_res, ar_res = calib["anchor_results"]
+        assert ro_res["matched_page"] == 52
+        assert ro_res["similarity"] >= 0.72
+        assert ar_res["matched_page"] == 48
+        assert ar_res["similarity"] >= 0.72
 
 

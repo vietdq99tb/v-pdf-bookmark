@@ -507,3 +507,229 @@ class TestV130TransientFileLockRetry:
         assert u_sleeps4 == []
 
 
+class TestV140WhitespaceAndGapSynthesis:
+    """T004 (US1 / FR-002, FR-015, SC-001)."""
+
+    def test_needs_gap_space_word_gap_and_stacked_diacritics(self) -> None:
+        from _vn_encoding import needs_gap_space
+
+        # Standard 11pt font: threshold = max(1.5, 11 * 0.15) = 1.65pt
+        assert needs_gap_space("Mục", "lục", 4.0, 11.0, 11.0) is True
+        assert needs_gap_space("Mục", "lục", 1.6, 11.0, 11.0) is False
+        assert needs_gap_space("Mục", "lục", -0.5, 11.0, 11.0) is False
+
+        # Existing boundary whitespace -> never double space
+        assert needs_gap_space("Mục ", "lục", 10.0, 11.0, 11.0) is False
+        assert needs_gap_space("Mục", " lục", 10.0, 11.0, 11.0) is False
+        assert needs_gap_space("", "lục", 10.0, 11.0, 11.0) is False
+        assert needs_gap_space("Mục", "", 10.0, 11.0, 11.0) is False
+
+        # Stacked Vietnamese combining diacritic -> never split base char from combining mark
+        assert needs_gap_space("a", "\u0301", 8.0, 11.0, 11.0) is False
+        assert needs_gap_space("e", "\u0323", 8.0, 40.0, 40.0) is False
+
+        # High-DPI 40pt font: threshold = max(1.5, 40 * 0.15) = 6.0pt
+        assert needs_gap_space("Bách", "bộ", 5.5, 40.0, 40.0) is False
+        assert needs_gap_space("Bách", "bộ", 6.2, 40.0, 40.0) is True
+
+    def test_extract_page_decoded_text_and_middle_band_whitespace_handling(self) -> None:
+        from _vn_encoding import (
+            TEXT_DICT_NO_IMAGES_FLAGS,
+            _extract_middle_band_text,
+            extract_page_decoded_text,
+        )
+
+        seen_flags: list[int | None] = []
+
+        class _FakeRect:
+            x0 = 0.0
+            y0 = 0.0
+            x1 = 1576.0
+            y1 = 2050.0
+            width = 1576.0
+            height = 2050.0
+
+        class _FakePage:
+            rect = _FakeRect()
+
+            def get_text(self, mode: str, flags: int | None = None):
+                assert mode == "dict"
+                seen_flags.append(flags)
+                return {
+                    "blocks": [
+                        {
+                            "type": 0,
+                            "lines": [
+                                {
+                                    "dir": (1.0, 0.0),
+                                    "bbox": (100.0, 900.0, 700.0, 944.0),
+                                    "spans": [
+                                        {"text": "Mục", "font": "Arial", "size": 40.0, "bbox": (100.0, 900.0, 180.0, 944.0)},
+                                        {"text": "lục", "font": "Arial", "size": 40.0, "bbox": (195.0, 900.0, 260.0, 944.0)},
+                                        {"text": " ", "font": "Arial", "size": 40.0, "bbox": (260.0, 900.0, 276.0, 944.0)},
+                                        {"text": "tra", "font": "Arial", "size": 40.0, "bbox": (276.0, 900.0, 340.0, 944.0)},
+                                        {"text": "cứu", "font": "Arial", "size": 40.0, "bbox": (356.0, 900.0, 440.0, 944.0)},
+                                    ],
+                                },
+                                {
+                                    "dir": (1.0, 0.0),
+                                    "bbox": (100.0, 1000.0, 300.0, 1044.0),
+                                    "spans": [
+                                        {"text": "ca", "font": "Arial", "size": 40.0, "bbox": (100.0, 1000.0, 140.0, 1044.0)},
+                                        {"text": "\u0301", "font": "Arial", "size": 40.0, "bbox": (148.0, 1000.0, 152.0, 1044.0)},
+                                        {"text": "nh", "font": "Arial", "size": 40.0, "bbox": (152.0, 1000.0, 200.0, 1044.0)},
+                                    ],
+                                },
+                            ],
+                        }
+                    ]
+                }
+
+        fake_pg = _FakePage()
+        full_text, _ = extract_page_decoded_text(fake_pg)
+        mid_text = _extract_middle_band_text(fake_pg)
+
+        assert seen_flags == [TEXT_DICT_NO_IMAGES_FLAGS, TEXT_DICT_NO_IMAGES_FLAGS]
+        assert "Mục lục tra cứu" in full_text
+        assert "Mục lục tra cứu" in mid_text
+        assert "cánh" in full_text  # wait -> 'ca' + combining acute + 'nh' == NFC 'cánh'
+        assert "cánh" in mid_text
+
+
+class TestV140ZeroImageCopyFlags:
+    """T009 (US2 / FR-005, FR-015, SC-003)."""
+
+    def test_text_dict_no_images_flags_clears_preserve_images_and_keeps_parity(
+        self, tmp_path
+    ) -> None:
+        from conftest import _insert_vn_text
+        from _vn_encoding import TEXT_DICT_NO_IMAGES_FLAGS
+
+        assert (TEXT_DICT_NO_IMAGES_FLAGS & pymupdf.TEXT_PRESERVE_IMAGES) == 0
+        assert (TEXT_DICT_NO_IMAGES_FLAGS & pymupdf.TEXT_PRESERVE_WHITESPACE) == (
+            pymupdf.TEXTFLAGS_DICT & pymupdf.TEXT_PRESERVE_WHITESPACE
+        )
+
+        # Create synthetic heavy-image page behind Vietnamese text
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 600, 800), False)
+        pix.set_rect(pix.irect, (210, 225, 240))
+        img_bytes = pix.tobytes("png")
+
+        pdf_path = tmp_path / "heavy_bg_parity.pdf"
+        doc = pymupdf.open()
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_image(pg.rect, stream=img_bytes, keep_proportion=False)
+        _insert_vn_text(pg, (72, 120), "Chương 1: Kiểm tra tốc độ trích xuất chữ", fontsize=16, bold=True)
+        _insert_vn_text(pg, (72, 180), "Văn bản tiếng Việt NFC đầy đủ dấu Đđ Ăă Ââ.", fontsize=12)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        with pymupdf.open(str(pdf_path)) as d:
+            page = d[0]
+            with_imgs = page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT)
+            no_imgs = page.get_text("dict", flags=TEXT_DICT_NO_IMAGES_FLAGS)
+
+        img_blocks_with = [b for b in with_imgs["blocks"] if b.get("type") == 1]
+        img_blocks_without = [b for b in no_imgs["blocks"] if b.get("type") == 1]
+        assert len(img_blocks_with) >= 1
+        assert img_blocks_without == []
+
+        txt_blocks_with = [{k: v for k, v in b.items() if k != "number"} for b in with_imgs["blocks"] if b.get("type") == 0]
+        txt_blocks_without = [{k: v for k, v in b.items() if k != "number"} for b in no_imgs["blocks"] if b.get("type") == 0]
+        assert txt_blocks_without == txt_blocks_with
+
+
+class TestV140OcrLayeredDetection:
+    """T015 (US3 / FR-008, FR-015, SC-004)."""
+
+    def test_assess_text_layer_health_detects_ocr_layered_and_normalizes_producer(
+        self, tmp_path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 112), False)
+        pix.set_rect(pix.irect, (250, 250, 250))
+        img_png = pix.tobytes("png")
+
+        def _make_pdf(name: str, page_count: int, img_pages: set[int], producer: str = "", creator: str = "", legacy: bool = False):
+            out = tmp_path / name
+            d = pymupdf.open()
+            for i in range(1, page_count + 1):
+                pg = d.new_page(width=595, height=842)
+                if i in img_pages:
+                    pg.insert_image(pg.rect, stream=img_png, keep_proportion=False)
+                if legacy:
+                    pg.insert_text((72, 200), "M\xf4c l\xf4c ti\xd5ng Vi\xd6t", fontname="helv", fontsize=12)
+                    for fi in pg.get_fonts():
+                        if "Helvetica" in fi[3]:
+                            d.xref_set_key(fi[0], "BaseFont", "/.VnTime")
+                else:
+                    _insert_vn_text(pg, (72, 200), f"Chương {i}: Nội dung tiếng Việt sạch có lớp chữ đầy đủ.", fontsize=12)
+            d.set_metadata({"producer": producer, "creator": creator})
+            d.save(str(out))
+            d.close()
+            return out
+
+        # 1. >=85% full-page images + clean text, no OCR producer -> digital_clean + is_ocr_layered=True
+        p_85 = _make_pdf("ocr_90pct.pdf", 10, set(range(1, 10)), producer="")
+        with pymupdf.open(str(p_85)) as d:
+            h1 = assess_text_layer_health(d)
+        assert h1["classification"] == "digital_clean"
+        assert h1["is_ocr_layered"] is True
+        assert h1["pdf_producer"] == ""
+
+        # 2. 60% full-page images (>=50% and <85%) + NFD/whitespace-padded ABBYY producer -> True & normalized
+        nfd_prod = unicodedata.normalize("NFD", "  ABBYY\t FineReader 15 — Tiếng Việt  ")
+        p_60_ocr = _make_pdf("ocr_75pct_abbyy.pdf", 4, {1, 2, 3}, producer=nfd_prod)
+        with pymupdf.open(str(p_60_ocr)) as d:
+            h2 = assess_text_layer_health(d)
+        assert h2["classification"] == "digital_clean"
+        assert h2["is_ocr_layered"] is True
+        assert h2["pdf_producer"] == "ABBYY FineReader 15 — Tiếng Việt"
+        assert unicodedata.is_normalized("NFC", h2["pdf_producer"])
+
+        # 3. >=85% images + legacy TCVN3 font -> digital_legacy_vn + is_ocr_layered=True
+        p_leg = _make_pdf("ocr_legacy.pdf", 5, {1, 2, 3, 4, 5}, producer="Tesseract OCR", legacy=True)
+        with pymupdf.open(str(p_leg)) as d:
+            h3 = assess_text_layer_health(d)
+        assert h3["classification"] == "digital_legacy_vn"
+        assert h3["is_ocr_layered"] is True
+
+        # 4. Born-digital negative control (1 cover image = 20% < 50%, Word producer)
+        p_dig = _make_pdf("born_digital_cover.pdf", 5, {1}, producer="Microsoft Word")
+        with pymupdf.open(str(p_dig)) as d:
+            h4 = assess_text_layer_health(d)
+        assert h4["classification"] == "digital_clean"
+        assert h4["is_ocr_layered"] is False
+        assert h4["pdf_producer"] == "Microsoft Word"
+
+        # 5. Negative control: 60% images + non-OCR producer
+        p_nonocr = _make_pdf("nonocr_75pct.pdf", 4, {1, 2, 3}, producer="ReportLab PDF Library")
+        with pymupdf.open(str(p_nonocr)) as d:
+            h5 = assess_text_layer_health(d)
+        assert 0.50 <= h5["full_page_image_ratio"] < 0.85
+        assert h5["is_ocr_layered"] is False
+
+        # 6. Producer length capped <= 200 chars
+        long_prod = "OCRmyPDF " + ("X" * 240)
+        p_long = _make_pdf("ocr_long_prod.pdf", 4, {1, 2, 3}, producer=long_prod)
+        with pymupdf.open(str(p_long)) as d:
+            h6 = assess_text_layer_health(d)
+        assert h6["is_ocr_layered"] is True
+        assert len(h6["pdf_producer"]) <= 200
+
+        # 7. Empty / 0-page fallback handled by scanned_image_only in existing code
+        # Pure scanned PDF (no text layer) -> is_ocr_layered=False
+        p_scan = tmp_path / "pure_scan_no_text.pdf"
+        ds = pymupdf.open()
+        for _ in range(3):
+            pg = ds.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=img_png, keep_proportion=False)
+        ds.set_metadata({"producer": "ABBYY FineReader 15"})
+        ds.save(str(p_scan))
+        ds.close()
+        with pymupdf.open(str(p_scan)) as d:
+            h7 = assess_text_layer_health(d)
+        assert h7["classification"] == "scanned_image_only"
+        assert h7["is_ocr_layered"] is False
+

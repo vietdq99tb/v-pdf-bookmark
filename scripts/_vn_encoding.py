@@ -17,6 +17,9 @@ from typing import Any, Callable, Sequence
 
 import pymupdf
 
+# Disable background image decoding/copying on every page.get_text('dict', ...) call
+TEXT_DICT_NO_IMAGES_FLAGS: int = int(pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+
 # Standard TCVN3 (ABC / TCVN 5712:1993) single-byte mapping to Unicode NFC
 _TCVN3_MAP: dict[str, str] = {
     "\xa1": "Ă",
@@ -188,6 +191,7 @@ _YEAR_RANGE_END_RE = re.compile(r"(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}\s*
 _BROKEN_OCR_TOKEN_RE = re.compile(
     r"(?:[A-Za-zÀ-ỹ]+['`^~][A-Za-zÀ-ỹ]+|[A-Za-z]{2,}\d[A-Za-z]{1,})"
 )
+_OCR_PRODUCER_RE = re.compile(r"abbyy|finereader|tesseract|ocrmypdf|omnipage|readiris|paper\s+capture|\bocr\b", re.IGNORECASE)
 
 
 def _strip_subset_prefix(font_name: str) -> str:
@@ -221,6 +225,29 @@ def normalize_nfc(text: str) -> str:
         return ""
     cleaned = _UNICODE_WS_RE.sub(" ", text).replace("\u00ad", "-")
     return unicodedata.normalize("NFC", cleaned)
+
+
+def needs_gap_space(
+    acc_text: str,
+    next_text: str,
+    dx: float,
+    prev_size: float,
+    cur_size: float,
+) -> bool:
+    """Return True when a horizontal word-gap space should be synthesized between adjacent spans.
+
+    Never inserts a space when boundary whitespace already exists, when next_text starts with
+    a combining diacritical mark (protecting stacked Vietnamese diacritics), or when dx does not
+    exceed max(1.5, min(prev_size, cur_size) * 0.15).
+    """
+    if not acc_text or not next_text:
+        return False
+    if acc_text[-1].isspace() or next_text[0].isspace():
+        return False
+    if unicodedata.category(next_text[0]) in ("Mn", "Mc"):
+        return False
+    min_sz = min(float(prev_size), float(cur_size))
+    return float(dx) > max(1.5, min_sz * 0.15)
 
 
 def decode_tcvn3(text: str, *, all_caps: bool = False) -> str:
@@ -606,21 +633,42 @@ def extract_page_decoded_text(page: pymupdf.Page) -> tuple[str, set[str]]:
     """Extract page text decoded per-span for legacy VN fonts, returning (text, legacy_fonts)."""
     legacy_found: set[str] = set()
     lines_out: list[str] = []
-    text_dict = page.get_text("dict")
+    text_dict = page.get_text("dict", flags=TEXT_DICT_NO_IMAGES_FLAGS)
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
+            direction = line.get("dir", (1.0, 0.0))
+            is_horiz = abs(float(direction[1])) <= 0.05
             parts: list[str] = []
+            prev_x1: float | None = None
+            prev_size: float = 0.0
             for span in line.get("spans", []):
                 font = span.get("font", "")
                 enc = detect_legacy_font(font)
                 if enc:
                     legacy_found.add(enc)
                 raw = span.get("text", "")
-                if raw:
-                    parts.append(decode_span_text(raw, font))
-            line_text = "".join(parts).strip()
+                if not raw:
+                    continue
+                decoded = decode_span_text(raw, font)
+                if not decoded:
+                    continue
+                sp_bbox = span.get("bbox")
+                sp_size = float(span.get("size", 11.0))
+                if (
+                    is_horiz
+                    and prev_x1 is not None
+                    and sp_bbox is not None
+                    and parts
+                    and needs_gap_space(parts[-1], decoded, float(sp_bbox[0]) - prev_x1, prev_size, sp_size)
+                ):
+                    parts.append(" ")
+                parts.append(decoded)
+                if sp_bbox is not None and decoded.strip():
+                    prev_x1 = float(sp_bbox[2])
+                    prev_size = sp_size
+            line_text = normalize_nfc("".join(parts)).strip()
             if line_text:
                 lines_out.append(line_text)
     return "\n".join(lines_out), legacy_found
@@ -660,7 +708,7 @@ def _extract_middle_band_text(
     y_lo = float(rect.y0) + h * y_lo_ratio
     y_hi = float(rect.y0) + h * y_hi_ratio
     lines_out: list[str] = []
-    text_dict = page.get_text("dict")
+    text_dict = page.get_text("dict", flags=TEXT_DICT_NO_IMAGES_FLAGS)
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
@@ -670,12 +718,33 @@ def _extract_middle_band_text(
                 mid_y = (float(lbbox[1]) + float(lbbox[3])) * 0.5
                 if mid_y < y_lo or mid_y > y_hi:
                     continue
+            direction = line.get("dir", (1.0, 0.0))
+            is_horiz = abs(float(direction[1])) <= 0.05
             parts: list[str] = []
+            prev_x1: float | None = None
+            prev_size: float = 0.0
             for span in line.get("spans", []):
                 raw = span.get("text", "")
-                if raw:
-                    parts.append(decode_span_text(raw, span.get("font", "")))
-            line_text = "".join(parts).strip()
+                if not raw:
+                    continue
+                decoded = decode_span_text(raw, span.get("font", ""))
+                if not decoded:
+                    continue
+                sp_bbox = span.get("bbox")
+                sp_size = float(span.get("size", 11.0))
+                if (
+                    is_horiz
+                    and prev_x1 is not None
+                    and sp_bbox is not None
+                    and parts
+                    and needs_gap_space(parts[-1], decoded, float(sp_bbox[0]) - prev_x1, prev_size, sp_size)
+                ):
+                    parts.append(" ")
+                parts.append(decoded)
+                if sp_bbox is not None and decoded.strip():
+                    prev_x1 = float(sp_bbox[2])
+                    prev_size = sp_size
+            line_text = normalize_nfc("".join(parts)).strip()
             if line_text:
                 lines_out.append(line_text)
     return "\n".join(lines_out)
@@ -753,6 +822,8 @@ def assess_text_layer_health(
             "legacy_fonts_detected": [],
             "mojibake_ratio": 0.0,
             "full_page_image_ratio": 0.0,
+            "is_ocr_layered": False,
+            "pdf_producer": "",
         }
 
     indices = sample_pages if sample_pages is not None else _sample_health_page_indices(page_count)
@@ -810,6 +881,17 @@ def assess_text_layer_health(
     else:
         classification = "digital_clean"
 
+    meta = doc.metadata or {}
+    pdf_producer = clean_title(str(meta.get("producer") or ""))[:200]
+    raw_creator = clean_title(str(meta.get("creator") or ""))
+    has_ocr_producer = bool(
+        _OCR_PRODUCER_RE.search(pdf_producer) or _OCR_PRODUCER_RE.search(raw_creator)
+    )
+    is_ocr_layered = bool(
+        classification in ("digital_clean", "digital_legacy_vn")
+        and (full_img_ratio >= 0.85 or (full_img_ratio >= 0.50 and has_ocr_producer))
+    )
+
     return {
         "classification": classification,
         "avg_chars_per_page": avg_chars,
@@ -819,4 +901,6 @@ def assess_text_layer_health(
         "legacy_fonts_detected": sorted(legacy_fonts),
         "mojibake_ratio": mojibake,
         "full_page_image_ratio": full_img_ratio,
+        "is_ocr_layered": is_ocr_layered,
+        "pdf_producer": pdf_producer,
     }

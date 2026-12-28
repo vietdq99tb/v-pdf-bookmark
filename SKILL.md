@@ -54,6 +54,8 @@ Kiểm tra ngay mã thoát & đọc `probe.json` bằng `read_file` hoặc `Get-
          --export-outline (Join-Path -Path $tmpJob -ChildPath "existing_outline.json")
        ```
     2. **Lớp 2 — Đối chiếu trực quan Mục lục / Thân bài**: Kết xuất lưới ảnh JPEG nén gọn đối chiếu trực tiếp các vùng khoảng trống mù lớn (`uncovered_gaps`, ví dụ phần Phụ lục hàng trăm trang bị bỏ sót tiểu mục) và các nút có bước nhảy lùi/nghi lệch trang trước khi cập nhật `outline.json` và ghi qua `apply`.
+- **`text_health.is_ocr_layered == true` / `ocr_verification_required == true` (PDF ảnh quét có lớp chữ OCR ẩn — `v1.4.0`, `QA-021`)**: Hệ thống giữ nguyên `classification` để tương thích ngược, ghi nhận `text_health.pdf_producer`, **khóa cứng `one_shot_eligible: false`** (tuyệt đối không ghi một chạm), và bắt buộc chạy hậu kiểm đối chiếu toàn cây `verify-anchors --outline` kèm rà soát bất thường chữ số trang OCR (ví dụ `305->1305`, `867->1867`, số thứ tự dính chữ số đầu dòng, nhiễu tiêu đề) trước khi bàn giao.
+- **Tối ưu tốc độ & tinh chỉnh kiểm toán `v1.4.0` (`QA-018`..`QA-020`, `QA-022`, `QA-023`)**: Toàn bộ lời gọi trích cấu trúc văn bản tắt sao chép ảnh nền (`TEXT_PRESERVE_IMAGES`), `verify-anchors --anchors` trích lười cửa sổ mốc (dự phòng Pass 2 toàn sách khi trượt mốc), `verify-anchors --outline` dùng `bisect` + chỉ mục từ khóa đảo ngược; `inspect-toc` miễn trừ các khoảng trống `Bảng tra cứu` / `Chỉ mục` / `Tài liệu tham khảo` không bung mục con (chuyển sang `localized_large_gap`, giữ `healthy`) và khóa cứng `detected_ordering: "physical_page"` khi `0` bước nhảy lùi trang.
 
 ### Bước 2 — Kiểm tra Cổng Trực quan & Rẽ nhánh theo `recommended_tier`
 
@@ -149,7 +151,7 @@ Kiểm tra ngay mã thoát & đọc `probe.json` bằng `read_file` hoặc `Get-
 Agent **CHỈ** gọi `apply` ngay không dừng Preview khi **TẤT CẢ 7 điều kiện** đều đúng:
 1. `extraction_tier in ("link_goto", "printed_toc", "vision_toc")` *(cấm tuyệt đối 1-shot với `body_headings`, `scanned_short`, `opt_in_ocr`, hoặc `chunked == true`)*.
 2. Đối chiếu mốc đạt chuẩn: `anchors_checked >= 3` AND `verified_rate >= 0.90` AND `monotonic_rate >= 0.95` AND `len(anomalies) == 0` AND `full_visual_sweep_required == false` *(với `vision_toc` trên PDF thuần ảnh `scanned_image_only` hoặc `hybrid_fake_ocr` có `page_count <= 300`, cổng 1-shot chỉ mở khóa sau bước đọc ảnh đơn `180–200 DPI` và đối chiếu trực quan `>= 3` trang mốc phân bổ đầu–giữa–cuối qua `render-pages --mode single --dpi 180` thay vì `verify-anchors` dạng văn bản; với mọi PDF ảnh quét `> 300` trang có `full_visual_sweep_required == true`, **CẤM 1-shot chỉ bằng 3 điểm mốc** và bắt buộc quét lưới kiểm chứng 100% thân bài; với `link_goto`, vượt qua sanity gate + đối chiếu mẫu 2–3 đích trang khớp)*.
-3. `signature_audit.has_signature == false`.
+3. `signature_audit.has_signature == false` AND `text_health.is_ocr_layered == false` AND `ocr_verification_required == false` *(PDF ảnh quét có lớp chữ OCR ẩn luôn bị khóa 1-shot và bắt buộc hậu kiểm toàn cây `verify-anchors --outline`)*.
 4. `encryption_audit.can_modify == true` và không thiếu mật khẩu.
 5. `existing_toc.status in ("empty", "broken")` *(tuyệt đối chặn 1-shot trên cây `"healthy"`, `"degraded"` hoặc `"flat"`, trừ khi người dùng đã yêu cầu tường minh làm lại bookmark)*.
 6. Không dùng `--in-place` (mặc định xuất bản sao mới `<stem>_bookmarked.pdf` không ghi đè tệp có sẵn từ trước phiên).

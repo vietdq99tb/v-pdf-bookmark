@@ -2314,7 +2314,549 @@ class TestV130ScientificIupacPrefixesAndSystemicGapGating:
         assert m_sb["existing_toc"]["audit_counts"]["large_gap_span_total"] == 125
 
 
+class TestV140HighDpiWhitespaceAndDynamic2ColToc:
+    """T005 (US1 / FR-001, FR-003, FR-004, FR-015, SC-001, SC-002)."""
+
+    def test_high_dpi_1576x2050_whitespace_preservation_and_decorative_glyph_filter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from _pdf_probe import _extract_decoded_fragments
+
+        class _FakeRect:
+            x0 = 0.0
+            y0 = 0.0
+            x1 = 1576.0
+            y1 = 2050.0
+            width = 1576.0
+            height = 2050.0
+
+        class _FakePage:
+            rect = _FakeRect()
+
+            def get_text(self, mode: str, flags: int | None = None):
+                assert mode == "dict"
+                return {
+                    "blocks": [
+                        {
+                            "type": 0,
+                            "lines": [
+                                # High-DPI normal line with explicit 40pt whitespace spans (>36pt old bug!)
+                                {
+                                    "dir": (1.0, 0.0),
+                                    "bbox": (100.0, 120.0, 650.0, 162.0),
+                                    "spans": [
+                                        {"text": "Mục", "font": "Arial", "size": 40.0, "flags": 16, "bbox": (100.0, 120.0, 190.0, 162.0)},
+                                        {"text": " ", "font": "Arial", "size": 40.0, "flags": 16, "bbox": (190.0, 120.0, 210.0, 162.0)},
+                                        {"text": "lục", "font": "Arial", "size": 40.0, "flags": 16, "bbox": (210.0, 120.0, 280.0, 162.0)},
+                                        {"text": " ", "font": "Arial", "size": 40.0, "flags": 16, "bbox": (280.0, 120.0, 300.0, 162.0)},
+                                        {"text": "tra", "font": "Arial", "size": 40.0, "flags": 16, "bbox": (300.0, 120.0, 370.0, 162.0)},
+                                        {"text": " ", "font": "Arial", "size": 40.0, "flags": 16, "bbox": (370.0, 120.0, 390.0, 162.0)},
+                                        {"text": "cứu", "font": "Arial", "size": 40.0, "flags": 16, "bbox": (390.0, 120.0, 470.0, 162.0)},
+                                    ],
+                                },
+                                # High-DPI line with word gaps (no explicit space span) + 49- prefix
+                                {
+                                    "dir": (1.0, 0.0),
+                                    "bbox": (100.0, 220.0, 620.0, 260.0),
+                                    "spans": [
+                                        {"text": "49‐", "font": "Arial", "size": 38.0, "flags": 0, "bbox": (100.0, 220.0, 155.0, 260.0)},
+                                        {"text": "Bách", "font": "Arial", "size": 38.0, "flags": 0, "bbox": (168.0, 220.0, 260.0, 260.0)},
+                                        {"text": "bộ", "font": "Arial", "size": 38.0, "flags": 0, "bbox": (272.0, 220.0, 320.0, 260.0)},
+                                        {"text": "Collins", "font": "Arial", "size": 38.0, "flags": 0, "bbox": (334.0, 220.0, 460.0, 260.0)},
+                                    ],
+                                },
+                                # Giant decorative non-alnum glyph (> 4.5% of 2050 = 92.25pt) MUST be filtered
+                                {
+                                    "dir": (1.0, 0.0),
+                                    "bbox": (80.0, 300.0, 100.0, 415.0),
+                                    "spans": [
+                                        {"text": "{", "font": "Arial", "size": 110.0, "flags": 0, "bbox": (80.0, 300.0, 100.0, 415.0)},
+                                    ],
+                                },
+                                # Cross-gutter merged horizontal line (gap_x = 120 >= max(24, 1.65*30=49.5)) MUST split into 2 fragments
+                                {
+                                    "dir": (1.0, 0.0),
+                                    "bbox": (100.0, 480.0, 1400.0, 512.0),
+                                    "spans": [
+                                        {"text": "Aconitum", "font": "Arial", "size": 30.0, "flags": 0, "bbox": (100.0, 480.0, 260.0, 512.0)},
+                                        {"text": "12", "font": "Arial", "size": 30.0, "flags": 0, "bbox": (680.0, 480.0, 720.0, 512.0)},
+                                        {"text": "     ", "font": "Arial", "size": 30.0, "flags": 0, "bbox": (720.0, 480.0, 840.0, 512.0)},
+                                        {"text": "Aloe", "font": "Arial", "size": 30.0, "flags": 0, "bbox": (840.0, 480.0, 920.0, 512.0)},
+                                        {"text": "45", "font": "Arial", "size": 30.0, "flags": 0, "bbox": (1360.0, 480.0, 1400.0, 512.0)},
+                                    ],
+                                },
+                            ],
+                        }
+                    ]
+                }
+
+        frags = _extract_decoded_fragments(_FakePage())
+        texts = [f["text"] for f in frags]
+        assert "Mục lục tra cứu" in texts
+        assert "49‐ Bách bộ Collins" in texts
+        assert "{" not in texts
+        # Cross-gutter line must have been split into two separate fragments
+        assert any("Aconitum" in t and "Aloe" not in t for t in texts)
+        assert any("Aloe" in t and "Aconitum" not in t for t in texts)
+        left_frag = next(f for f in frags if "Aconitum" in f["text"])
+        right_frag = next(f for f in frags if "Aloe" in f["text"])
+        assert left_frag["x1"] < 760.0
+        assert right_frag["x0"] > 800.0
+
+    def test_off_center_2col_toc_extraction_and_1col_folio_rail_guard(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+        from _pdf_probe import _split_column_fragments, extract_tier2_printed_toc
+
+        # 1. Off-center 2-column ToC (1576x2050 pt, gutter at x ~ 845 pt = 53.6% width, font 28pt)
+        pdf_2col = tmp_path / "high_dpi_off_center_2col_toc.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 31):
+            pg = doc.new_page(width=1576, height=2050)
+            _insert_vn_text(pg, (120, 200), f"Nội dung cây thuốc trang {i}", fontsize=30)
+
+        # Back ToC across 4 pages (pages 31..34)
+        page_cursor = 1
+        for tp in range(4):
+            pg = doc.new_page(width=1576, height=2050)
+            if tp == 0:
+                _insert_vn_text(pg, (560, 140), "MỤC LỤC TRA CỨU", fontsize=40, bold=True)
+            y = 260
+            for row in range(6):
+                # Left column x=100..780 (folio at 730)
+                if tp == 0 and row == 1:
+                    # Wrapped multi-line title at font size 28pt (dy > 28pt old fixed threshold!)
+                    _insert_vn_text(pg, (100, y), f"Mục {page_cursor} Cây thuốc quý", fontsize=28)
+                    _insert_vn_text(pg, (100, y + 40), "phân vùng Tây Bắc", fontsize=28)
+                    _insert_vn_text(pg, (710, y + 40), str(page_cursor), fontsize=28)
+                    y += 100
+                else:
+                    _insert_vn_text(pg, (100, y), f"Mục trái {tp + 1}.{row + 1}", fontsize=28)
+                    _insert_vn_text(pg, (710, y), str(page_cursor), fontsize=28)
+                    y += 64
+                page_cursor += 1
+            y = 260
+            for row in range(6):
+                # Right column x=900..1490 (shifted right of center 788pt!)
+                _insert_vn_text(pg, (900, y), f"Mục phải {tp + 1}.{row + 1}", fontsize=28)
+                _insert_vn_text(pg, (1430, y), str(page_cursor), fontsize=28)
+                y += 64
+                page_cursor += 1
+
+        doc.save(str(pdf_2col))
+        doc.close()
+
+        with pymupdf.open(str(pdf_2col)) as d:
+            t2 = extract_tier2_printed_toc(d)
+
+        assert t2["location"] == "back"
+        assert t2["candidate_pages"] == [31, 32, 33, 34]
+        assert len(t2["lines"]) >= 48
+        # Verify monotonic trailing page order within each ToC page (left col then right col)
+        for pnum in (31, 32, 33, 34):
+            pg_nums = [int(ln["trailing_page"]) for ln in t2["lines"] if ln["page"] == pnum and str(ln["trailing_page"]).isdigit()]
+            assert pg_nums == sorted(pg_nums), f"Page {pnum} trailing pages not monotonic: {pg_nums}"
+        # Verify wrapped high-DPI title was stitched together
+        assert any("Cây thuốc quý phân vùng Tây Bắc" in ln["text"] for ln in t2["lines"])
+
+        # 2. 1-column standard ToC with right-aligned page numbers MUST NOT be split into 2 columns
+        one_col_frags = []
+        for idx in range(6):
+            y0 = 120.0 + idx * 24.0
+            one_col_frags.append(
+                {
+                    "x0": 60.0,
+                    "y0": y0,
+                    "x1": 210.0,
+                    "y1": y0 + 14.0,
+                    "text": f"Chương {idx + 1}: Tổng quan",
+                    "font_size": 11.0,
+                    "is_bold": False,
+                    "dir": (1.0, 0.0),
+                }
+            )
+            one_col_frags.append(
+                {
+                    "x0": 510.0,
+                    "y0": y0,
+                    "x1": 530.0,
+                    "y1": y0 + 14.0,
+                    "text": str((idx + 1) * 10),
+                    "font_size": 11.0,
+                    "is_bold": False,
+                    "dir": (1.0, 0.0),
+                }
+            )
+        cols = _split_column_fragments(one_col_frags, 595.0)
+        assert len(cols) == 1
 
 
+class TestV140ZeroImageCopyAndBisectChrome:
+    """T010 (US2 / FR-005, FR-007, FR-015, SC-003)."""
 
+    def test_zero_image_copy_flags_in_probe_extractors(self) -> None:
+        from _pdf_probe import _extract_decoded_fragments, _extract_text_in_rect
+        from _vn_encoding import TEXT_DICT_NO_IMAGES_FLAGS
+
+        seen_flags: list[int | None] = []
+
+        class _FakeRect:
+            x0 = 0.0
+            y0 = 0.0
+            x1 = 595.0
+            y1 = 842.0
+            width = 595.0
+            height = 842.0
+
+        class _FakePage:
+            rect = _FakeRect()
+
+            def get_text(self, mode: str, flags: int | None = None, clip=None):
+                assert mode == "dict"
+                seen_flags.append(flags)
+                return {
+                    "blocks": [
+                        {
+                            "type": 0,
+                            "lines": [
+                                {
+                                    "dir": (1.0, 0.0),
+                                    "bbox": (72.0, 100.0, 320.0, 114.0),
+                                    "spans": [
+                                        {"text": "Chương", "font": "Arial", "size": 12.0, "flags": 16, "bbox": (72.0, 100.0, 120.0, 114.0)},
+                                        {"text": "1", "font": "Arial", "size": 12.0, "flags": 16, "bbox": (126.0, 100.0, 134.0, 114.0)},
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+
+        fp = _FakePage()
+        frags = _extract_decoded_fragments(fp)
+        rect_txt = _extract_text_in_rect(fp, pymupdf.Rect(70, 95, 330, 120))
+        assert [f["text"] for f in frags] == ["Chương 1"]
+        assert rect_txt == "Chương 1"
+        assert seen_flags == [TEXT_DICT_NO_IMAGES_FLAGS, TEXT_DICT_NO_IMAGES_FLAGS]
+
+    def test_detect_sliding_window_chrome_bisect_parity(self) -> None:
+        from _pdf_probe import _STANDALONE_PAGE_NUM_RE, _chrome_key, _detect_sliding_window_chrome
+
+        def _make_frag(txt: str, y0: float, y1: float) -> dict:
+            return {"x0": 72.0, "y0": y0, "x1": 300.0, "y1": y1, "text": txt, "font_size": 10.0, "is_bold": False, "dir": (1.0, 0.0)}
+
+        page_frags: dict[int, tuple[float, list[dict]]] = {}
+        for pnum in range(1, 41):
+            frags = []
+            # Continuous header on pages 1..15 (10-page window)
+            if 1 <= pnum <= 15:
+                frags.append(_make_frag(f"Chương 1: Kiến trúc - {pnum}", 30.0, 42.0))
+            # Alternating recto/verso header on pages 18..36 (14-page parity window)
+            if 18 <= pnum <= 36:
+                if pnum % 2 == 0:
+                    frags.append(_make_frag("Tên Sách Chẵn", 30.0, 42.0))
+                else:
+                    frags.append(_make_frag("Tên Chương Lẻ", 30.0, 42.0))
+            # Sparse non-chrome header on pages 1, 20, 39 (gap > 13)
+            if pnum in (1, 20, 39):
+                frags.append(_make_frag("Ghi chú đặc biệt", 60.0, 72.0))
+            # Standalone footer page number
+            frags.append(_make_frag(str(pnum), 780.0, 792.0))
+            # Middle body text (never chrome)
+            frags.append(_make_frag("Thân bài trang", 400.0, 414.0))
+            page_frags[pnum] = (842.0, frags)
+
+        # Reference O(N^2) implementation matching v1.3.0 semantics
+        occ: dict[tuple[str, str], list[tuple[int, int]]] = {}
+        ref_strip: set[tuple[int, int]] = set()
+        ref_pats: set[str] = set()
+        for pnum, (page_h, frags) in page_frags.items():
+            for f_idx, frag in enumerate(frags):
+                in_top = frag["y0"] <= page_h * 0.12
+                in_bot = frag["y1"] >= page_h * 0.88
+                if not (in_top or in_bot):
+                    continue
+                txt = frag["text"].strip()
+                if _STANDALONE_PAGE_NUM_RE.match(txt):
+                    ref_strip.add((pnum, f_idx))
+                    ref_pats.add("#")
+                    continue
+                key = _chrome_key(txt)
+                if key:
+                    occ.setdefault(("top" if in_top else "bottom", key), []).append((pnum, f_idx))
+        for (_band, key), occ_list in occ.items():
+            if len(occ_list) < 3:
+                continue
+            pages_only = [p for p, _ in occ_list]
+            for pnum, f_idx in occ_list:
+                in_10 = sum(1 for p in pages_only if abs(p - pnum) <= 9)
+                in_14_p = sum(1 for p in pages_only if abs(p - pnum) <= 13 and (p % 2 == pnum % 2))
+                if in_10 >= 3 or in_14_p >= 3:
+                    ref_strip.add((pnum, f_idx))
+                    ref_pats.add(key)
+
+        got_strip, got_pats = _detect_sliding_window_chrome(page_frags)
+        assert got_strip == ref_strip
+        assert got_pats == ref_pats
+        assert len(got_strip) > 40
+
+
+class TestV140OcrLayeredProbeGate:
+    """T016 (US3 / FR-008, FR-009, FR-015, SC-004)."""
+
+    def test_build_probe_manifest_ocr_layered_locks_one_shot_and_keeps_digital_eligible(
+        self, pdf_valid_links_toc: Path, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+        from _pdf_probe import build_probe_manifest
+
+        # 1. Clean born-digital PDF with valid LINK_GOTO ToC stays eligible
+        with pymupdf.open(str(pdf_valid_links_toc)) as d:
+            m_clean = build_probe_manifest(
+                d,
+                source_pdf=pdf_valid_links_toc,
+                source_sha256="a" * 64,
+                encryption_audit={"is_encrypted": False, "needs_pass": False, "authenticated": True, "can_modify": True},
+            )
+        assert m_clean["text_health"]["is_ocr_layered"] is False
+        assert m_clean["ocr_verification_required"] is False
+        assert m_clean["one_shot_eligible"] is True
+
+        # 2. OCR-layered scanned PDF with valid LINK_GOTO ToC MUST lock one_shot_eligible=False
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 112), False)
+        pix.set_rect(pix.irect, (248, 248, 248))
+        img_png = pix.tobytes("png")
+
+        ocr_pdf = tmp_path / "ocr_layered_with_links.pdf"
+        doc = pymupdf.open()
+        for _ in range(8):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=img_png, keep_proportion=False)
+        p1 = doc[0]
+        _insert_vn_text(p1, (220, 70), "MỤC LỤC", fontsize=16, bold=True)
+        items = [
+            ("Chương 1: Mở đầu", 2),
+            ("Chương 2: Phương pháp", 4),
+            ("Chương 3: Kết quả", 6),
+            ("Chương 4: Kết luận", 8),
+        ]
+        y = 120
+        for title, target in items:
+            _insert_vn_text(p1, (72, y), f"{title} .................... {target}", fontsize=11)
+            p1.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(70, y - 14, 520, y + 4), "page": target - 1})
+            _insert_vn_text(doc[target - 1], (72, 120), f"{title} với nội dung văn bản OCR đầy đủ.", fontsize=14, bold=True)
+            y += 28
+        for idx in range(1, 8):
+            _insert_vn_text(doc[idx], (72, 200), "Đoạn văn bản lớp chữ OCR ẩn có thể tìm kiếm.", fontsize=11)
+        doc.set_metadata({"producer": "ABBYY FineReader 15"})
+        doc.save(str(ocr_pdf))
+        doc.close()
+
+        with pymupdf.open(str(ocr_pdf)) as d:
+            m_ocr = build_probe_manifest(
+                d,
+                source_pdf=ocr_pdf,
+                source_sha256="b" * 64,
+                encryption_audit={"is_encrypted": False, "needs_pass": False, "authenticated": True, "can_modify": True},
+            )
+        assert m_ocr["recommended_tier"] == "link_goto"
+        assert m_ocr["text_health"]["classification"] == "digital_clean"
+        assert m_ocr["text_health"]["is_ocr_layered"] is True
+        assert m_ocr["text_health"]["pdf_producer"] == "ABBYY FineReader 15"
+        assert m_ocr["ocr_verification_required"] is True
+        assert m_ocr["one_shot_eligible"] is False
+
+
+class TestV140ExemptBackMatterGapsAndMonotonicOrdering:
+    """T022 (US4 / FR-010, FR-011, FR-012, FR-015, SC-005, SC-006)."""
+
+    def test_exempt_back_matter_3_table_gaps_stay_healthy_and_systemic_body_gaps_degrade(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. TC-04 mirror: 1,676p dictionary with 3 exempt back-matter tables (101 + 64 + 99 = 264p = 15.75%)
+        tc04_pdf = tmp_path / "dict_1676p_3_exempt_tables.pdf"
+        doc = pymupdf.open()
+        for _ in range(1676):
+            doc.new_page(width=595, height=842)
+        toc: list[list] = [[1, "Vần A", 1], [2, "Cây thuốc 1", 1]]
+        idx = 2
+        for pg in range(3, 1412, 2):
+            toc.append([2, f"Cây thuốc {idx}", pg])
+            idx += 1
+        toc.append([1, "Bảng tra tổng quát theo Hệ thống phân loại", 1412])
+        toc.append([1, "Bảng tra cứu tên khoa học", 1513])
+        toc.append([1, "Bảng tra cứu tên tiếng Việt", 1577])
+        doc.set_toc(toc, collapse=1)
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(tc04_pdf))
+        doc.close()
+
+        rep_tc04 = tmp_path / "inspect_tc04.json"
+        p_tc04 = _run_cli("inspect-toc", "--pdf", str(tc04_pdf), "--out", str(rep_tc04))
+        assert p_tc04.returncode == 0, p_tc04.stderr + p_tc04.stdout
+        ar = json.loads(rep_tc04.read_text(encoding="utf-8"))["audit_report"]
+        assert ar["status"] == "healthy"
+        assert ar["quality_flags"] == []
+        assert "localized_large_gap" in ar["ux_flags"]
+        ac = ar["audit_counts"]
+        assert ac["large_gap_count"] == 3
+        assert ac["large_gap_span_total"] == 264
+        assert ac["exempt_gap_count"] == 3
+        assert ac["non_exempt_gap_count"] == 0
+        assert ac["non_exempt_gap_span_total"] == 0
+        assert len(ar["uncovered_gaps"]) == 3
+
+        # 2. Systemic non-exempt: 700p with 3 body gaps of 52p each (156/700 = 22.3% >= 20%, < 25%) -> degraded!
+        sys3_pdf = tmp_path / "body_700p_3_gaps_22pct.pdf"
+        d3 = pymupdf.open()
+        for _ in range(700):
+            d3.new_page(width=595, height=842)
+        toc3: list[list] = [[1, "Phần thân bài", 1]]
+        cur = 1
+        for i in range(60):
+            toc3.append([2, f"Mục {i + 1}", cur])
+            cur += 2
+        # Gap 1: 119 -> 171 (52p)
+        cur = 171
+        for i in range(60):
+            toc3.append([2, f"Chương B.{i + 1}", cur])
+            cur += 2
+        # Gap 2: 289 -> 341 (52p)
+        cur = 341
+        for i in range(60):
+            toc3.append([2, f"Chương C.{i + 1}", cur])
+            cur += 2
+        # Gap 3: 459 -> 511 (52p)
+        cur = 511
+        for i in range(90):
+            toc3.append([2, f"Chương D.{i + 1}", cur])
+            cur += 2
+        d3.set_toc(toc3, collapse=1)
+        d3.set_pagemode("UseOutlines")
+        d3.save(str(sys3_pdf))
+        d3.close()
+
+        rep_sys3 = tmp_path / "inspect_sys3.json"
+        p_s3 = _run_cli("inspect-toc", "--pdf", str(sys3_pdf), "--out", str(rep_sys3))
+        assert p_s3.returncode == 0
+        ar3 = json.loads(rep_sys3.read_text(encoding="utf-8"))["audit_report"]
+        assert ar3["status"] == "degraded"
+        assert "large_uncovered_gap" in ar3["quality_flags"]
+        assert ar3["audit_counts"]["exempt_gap_count"] == 0
+        assert ar3["audit_counts"]["non_exempt_gap_count"] == 3
+        assert ar3["audit_counts"]["non_exempt_gap_span_total"] == 156
+
+        # 3. Boundary: 1,000p with 3 non-exempt body gaps of 55p each (165/1000 = 16.5% < 20%) -> healthy!
+        ok3_pdf = tmp_path / "body_1000p_3_gaps_16pct.pdf"
+        dok = pymupdf.open()
+        for _ in range(1000):
+            dok.new_page(width=595, height=842)
+        toc_ok: list[list] = [[1, "Phần thân bài", 1]]
+        cur = 1
+        for grp in range(4):
+            n_items = 80 if grp < 3 else 180
+            for i in range(n_items):
+                if cur <= 1000:
+                    toc_ok.append([2, f"Chuyên đề {grp + 1}.{i + 1}", cur])
+                    cur += 2
+            if grp < 3:
+                cur += 53  # jump of 55p from last entry (cur-2)
+        dok.set_toc(toc_ok, collapse=1)
+        dok.set_pagemode("UseOutlines")
+        dok.save(str(ok3_pdf))
+        dok.close()
+
+        rep_ok3 = tmp_path / "inspect_ok3.json"
+        p_ok3 = _run_cli("inspect-toc", "--pdf", str(ok3_pdf), "--out", str(rep_ok3))
+        assert p_ok3.returncode == 0
+        ar_ok = json.loads(rep_ok3.read_text(encoding="utf-8"))["audit_report"]
+        assert ar_ok["status"] == "healthy"
+        assert "localized_large_gap" in ar_ok["ux_flags"]
+        assert ar_ok["audit_counts"]["non_exempt_gap_count"] == 3
+        assert ar_ok["audit_counts"]["non_exempt_gap_span_total"] < 200
+
+        # 4. Exempt regex covers all documented back-matter reference headings
+        from _pdf_probe import _EXEMPT_LARGE_GAP_HEADING_RE
+
+        for heading in (
+            "Bảng tra tổng quát theo Hệ thống phân loại",
+            "Bảng tra cứu tên khoa học",
+            "Bảng tra cứu tên tiếng Việt",
+            "Chỉ mục",
+            "Index",
+            "Tài liệu tham khảo",
+            "References",
+            "Bibliography",
+            "Danh mục hình",
+            "Danh mục bảng",
+            "Danh mục từ viết tắt",
+            "Danh mục ký hiệu",
+            "List of Figures",
+            "List of Tables",
+            "Chuẩn bị phổ",
+            "Phổ hồng ngoại",
+            "II. Tài liệu tham khảo",
+            "3. Bảng tra cứu",
+        ):
+            assert _EXEMPT_LARGE_GAP_HEADING_RE.match(heading), f"Should be exempt: {heading}"
+        for body_heading in ("Chương 3: Dược liệu nhiệt đới", "Chuyên luận 120", "Phụ lục thưa 1"):
+            assert not _EXEMPT_LARGE_GAP_HEADING_RE.match(body_heading), f"Must NOT be exempt: {body_heading}"
+
+    def test_monotonic_van_a_to_l_returns_physical_page_vs_cross_jump_alphabetical(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Monotonic Vần A..L (0 backward jumps) MUST return detected_ordering == "physical_page"
+        mono_pdf = tmp_path / "dict_monotonic_van_a_l.pdf"
+        dm = pymupdf.open()
+        for _ in range(120):
+            dm.new_page(width=595, height=842)
+        toc_m: list[list] = []
+        pg = 1
+        for letter in ("A", "B", "C", "D", "E", "G", "H", "K", "L"):
+            toc_m.append([1, f"Vần {letter}", pg])
+            toc_m.append([2, f"Cây {letter}1", pg])
+            toc_m.append([2, f"Cây {letter}2", pg + 3])
+            pg += 10
+        dm.set_toc(toc_m, collapse=1)
+        dm.set_pagemode("UseOutlines")
+        dm.save(str(mono_pdf))
+        dm.close()
+
+        rep_m = tmp_path / "inspect_mono_van.json"
+        pm = _run_cli("inspect-toc", "--pdf", str(mono_pdf), "--out", str(rep_m))
+        assert pm.returncode == 0
+        env_m = json.loads(rep_m.read_text(encoding="utf-8"))
+        assert env_m["audit_report"]["status"] == "healthy"
+        assert env_m["audit_report"]["detected_ordering"] == "physical_page"
+        assert env_m["outline_document"]["ordering"] == "physical_page"
+
+        # 2. Cross-jump A-Z index (>= 1 backward jump) MUST keep detected_ordering == "alphabetical"
+        az_pdf = tmp_path / "index_az_cross_jump.pdf"
+        da = pymupdf.open()
+        for _ in range(100):
+            da.new_page(width=595, height=842)
+        toc_a = [
+            [1, "Vần A", 10],
+            [2, "An tức hương", 10],
+            [2, "A ngùy", 80],
+            [1, "Vần B", 25],
+            [2, "Bạc hà", 25],
+            [2, "Bạch cập", 5],
+            [1, "Vần C", 40],
+            [2, "Cam thảo", 40],
+            [2, "Cát căn", 15],
+        ]
+        da.set_toc(toc_a, collapse=1)
+        da.set_pagemode("UseOutlines")
+        da.save(str(az_pdf))
+        da.close()
+
+        rep_a = tmp_path / "inspect_az_jump.json"
+        pa = _run_cli("inspect-toc", "--pdf", str(az_pdf), "--out", str(rep_a))
+        assert pa.returncode == 0
+        env_a = json.loads(rep_a.read_text(encoding="utf-8"))
+        assert env_a["audit_report"]["status"] == "healthy"
+        assert env_a["audit_report"]["detected_ordering"] == "alphabetical"
+        assert env_a["outline_document"]["ordering"] == "alphabetical"
 
