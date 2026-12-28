@@ -7,10 +7,17 @@ specs/001-auto-pdf-bookmark/data-model.md and contracts/outline-schema.json.
 
 from __future__ import annotations
 
+import copy
+import math
 import re
 from typing import Any, Sequence
 
-from _vn_encoding import clean_title
+from _vn_encoding import (
+    VIETNAMESE_BUCKET_ORDER,
+    clean_title,
+    vietnamese_letter_bucket,
+    vietnamese_sort_key,
+)
 
 VALID_EXTRACTION_TIERS = frozenset(
     {
@@ -25,6 +32,7 @@ VALID_EXTRACTION_TIERS = frozenset(
 )
 NON_ONE_SHOT_TIERS = frozenset({"body_headings", "scanned_short", "opt_in_ocr"})
 VALID_CONFIDENCES = frozenset({"high", "medium", "low"})
+VALID_ORDERINGS = frozenset({"physical_page", "alphabetical", "custom"})
 DOC_ALLOWED_KEYS = frozenset(
     {
         "schema_version",
@@ -36,6 +44,7 @@ DOC_ALLOWED_KEYS = frozenset(
         "confidence",
         "legal_budget_capped",
         "one_shot_eligible",
+        "ordering",
         "entries",
     }
 )
@@ -47,6 +56,9 @@ NODE_ALLOWED_KEYS = frozenset(
         "printed_page",
         "anchor_verified",
         "warning",
+        "italic",
+        "bold",
+        "color",
     }
 )
 VALID_RECEIPT_STATUSES = frozenset({"PASS", "FAIL"})
@@ -74,17 +86,79 @@ RECEIPT_ALLOWED_KEYS = RECEIPT_REQUIRED_KEYS | frozenset(
     {
         "backup_pdf",
         "sanitizer_adjustments",
+        "styles_preserved",
+        "styled_bookmark_count",
         "collapse_level_applied",
         "hierarchy_warnings",
         "warnings",
     }
 )
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_LETTER_BUCKET_HEADER_RE = re.compile(
+    r"^\s*(?:vần\s+[a-zA-ZăĂâÂđĐêÊôÔơƠưƯ#]|[a-zA-ZăĂâÂđĐêÊôÔơƠưƯ])\s*$",
+    re.IGNORECASE,
+)
 _LEGAL_ARTICLE_RE = re.compile(r"^\s*điều\s+\d+\b", re.IGNORECASE)
 _LEGAL_HIGHER_TIER_RE = re.compile(
     r"^\s*(?:phần\s+(?:thứ\s+\S+|[ivxlcdm]+|\d+)|chương\s+(?:[ivxlcdm]+|\d+)|mục\s+(?:[ivxlcdm]+|\d+))\b",
     re.IGNORECASE,
 )
+
+
+def normalize_bookmark_color(value: Any) -> list[float] | None:
+    """Normalize optional BookmarkNode.color ('#RRGGBB' or 3-element RGB in [0.0, 1.0])
+    into a 3-float list rounded to 4 decimals, or None when absent.
+
+    Raises ValueError for invalid hex syntax, non-3-element arrays, booleans,
+    non-finite floats, or out-of-range channel values.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not _HEX_COLOR_RE.fullmatch(value):
+            raise ValueError(
+                f"Mã màu hex không hợp lệ ({value!r}); yêu cầu định dạng 6 chữ số thập lục phân '#RRGGBB'."
+            )
+        return [
+            round(int(value[1:3], 16) / 255.0, 4),
+            round(int(value[3:5], 16) / 255.0, 4),
+            round(int(value[5:7], 16) / 255.0, 4),
+        ]
+    if isinstance(value, (list, tuple)):
+        if len(value) != 3:
+            raise ValueError(
+                f"Mảng màu RGB phải có đúng 3 thành phần [r, g, b] (nhận được {len(value)} phần tử)."
+            )
+        out: list[float] = []
+        for idx, ch in enumerate(value):
+            if isinstance(ch, bool) or not isinstance(ch, (int, float)):
+                raise ValueError(
+                    f"Thành phần màu color[{idx}] phải là số thực hữu hạn trong [0.0, 1.0] (không phải boolean)."
+                )
+            fval = float(ch)
+            if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+                raise ValueError(
+                    f"Thành phần màu color[{idx}]={fval!r} nằm ngoài đoạn hợp lệ [0.0, 1.0]."
+                )
+            out.append(round(fval, 4))
+        return out
+    raise ValueError(
+        f"Thuộc tính 'color' phải là null, chuỗi '#RRGGBB' hoặc mảng 3 số thực [r, g, b] trong [0.0, 1.0] (nhận được {type(value).__name__})."
+    )
+
+
+def is_non_default_bookmark_color(color: Any, *, tol: float = 1e-3) -> bool:
+    """Return True iff color is a valid 3-channel RGB sequence differing from default black (0, 0, 0)."""
+    if color is None or not isinstance(color, (list, tuple)) or len(color) != 3:
+        return False
+    try:
+        vals = [float(c) for c in color]
+    except (TypeError, ValueError):
+        return False
+    if any(not math.isfinite(v) for v in vals):
+        return False
+    return any(abs(v) > tol for v in vals)
 
 
 def normalize_levels_stack(raw_levels: Sequence[int]) -> list[int]:
@@ -171,6 +245,7 @@ def sanitize_entries(
     max_depth: int | None = None,
     legal_budget: int | None = None,
     force_include_articles: bool = False,
+    ordering: str = "physical_page",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Sanitize BookmarkNode list for PyMuPDF set_toc() safety and NFC hygiene.
 
@@ -229,6 +304,18 @@ def sanitize_entries(
             node["anchor_verified"] = item["anchor_verified"]
         if "warning" in item:
             node["warning"] = item["warning"]
+        if item.get("italic") is True:
+            node["italic"] = True
+        if item.get("bold") is True:
+            node["bold"] = True
+        if item.get("color") is not None:
+            try:
+                norm_color = normalize_bookmark_color(item["color"])
+            except ValueError:
+                adjustments += 1
+                norm_color = None
+            if norm_color is not None:
+                node["color"] = norm_color
         prelim.append(node)
 
     if not prelim:
@@ -296,43 +383,44 @@ def sanitize_entries(
         for node, fl in zip(deduped, final_levels):
             node["level"] = fl
 
-    # Non-blocking hierarchy ordering warnings (FR-012 / U12):
+    # Non-blocking hierarchy ordering warnings (FR-012 / U12, suppressed for explicit alphabetical/custom ordering — FR-006):
     # - child pointing earlier than its active parent (page < parent.page)
     # - sibling stepping backward relative to previous same-level sibling or preceding higher/equal node
     hierarchy_warnings: list[str] = []
-    active_by_level: dict[int, tuple[str, int]] = {}
-    prev_node: dict[str, Any] | None = None
-    for node in deduped:
-        lvl = int(node["level"])
-        pg = int(node["page"])
-        title = str(node["title"])
-        node_warns: list[str] = []
+    if ordering not in ("alphabetical", "custom"):
+        active_by_level: dict[int, tuple[str, int]] = {}
+        prev_node: dict[str, Any] | None = None
+        for node in deduped:
+            lvl = int(node["level"])
+            pg = int(node["page"])
+            title = str(node["title"])
+            node_warns: list[str] = []
 
-        if lvl > 1 and (lvl - 1) in active_by_level:
-            parent_title, parent_page = active_by_level[lvl - 1]
-            if pg < parent_page:
+            if lvl > 1 and (lvl - 1) in active_by_level:
+                parent_title, parent_page = active_by_level[lvl - 1]
+                if pg < parent_page:
+                    node_warns.append(
+                        f"Mục con '{title}' (tr. {pg}) trỏ trước mục cha '{parent_title}' (tr. {parent_page})."
+                    )
+
+            prev_sib = active_by_level.get(lvl)
+            if prev_sib is not None and pg < prev_sib[1]:
                 node_warns.append(
-                    f"Mục con '{title}' (tr. {pg}) trỏ trước mục cha '{parent_title}' (tr. {parent_page})."
+                    f"Mục '{title}' (tr. {pg}) lùi trang so với mục anh em trước đó '{prev_sib[0]}' (tr. {prev_sib[1]})."
+                )
+            elif prev_node is not None and lvl <= int(prev_node["level"]) and pg < int(prev_node["page"]):
+                node_warns.append(
+                    f"Mục '{title}' (tr. {pg}) lùi trang so với mục đứng trước '{prev_node['title']}' (tr. {prev_node['page']})."
                 )
 
-        prev_sib = active_by_level.get(lvl)
-        if prev_sib is not None and pg < prev_sib[1]:
-            node_warns.append(
-                f"Mục '{title}' (tr. {pg}) lùi trang so với mục anh em trước đó '{prev_sib[0]}' (tr. {prev_sib[1]})."
-            )
-        elif prev_node is not None and lvl <= int(prev_node["level"]) and pg < int(prev_node["page"]):
-            node_warns.append(
-                f"Mục '{title}' (tr. {pg}) lùi trang so với mục đứng trước '{prev_node['title']}' (tr. {prev_node['page']})."
-            )
+            if node_warns:
+                hierarchy_warnings.extend(node_warns)
+                if not node.get("warning"):
+                    node["warning"] = "; ".join(node_warns)
 
-        if node_warns:
-            hierarchy_warnings.extend(node_warns)
-            if not node.get("warning"):
-                node["warning"] = "; ".join(node_warns)
-
-        active_by_level = {k: v for k, v in active_by_level.items() if k < lvl}
-        active_by_level[lvl] = (title, pg)
-        prev_node = node
+            active_by_level = {k: v for k, v in active_by_level.items() if k < lvl}
+            active_by_level[lvl] = (title, pg)
+            prev_node = node
 
     return deduped, {
         "adjustments": adjustments,
@@ -402,6 +490,13 @@ def validate_outline_document(
         if not isinstance(lbc, bool):
             errors.append("Field 'legal_budget_capped' must be a boolean.")
 
+    if "ordering" in doc:
+        ord_val = doc["ordering"]
+        if not isinstance(ord_val, str) or ord_val not in VALID_ORDERINGS:
+            errors.append(
+                f"Field 'ordering' must be one of {sorted(VALID_ORDERINGS)}, got {ord_val!r}."
+            )
+
     ose = doc.get("one_shot_eligible")
     if ose is not None and not isinstance(ose, bool):
         errors.append("Field 'one_shot_eligible' must be a boolean or null.")
@@ -451,6 +546,27 @@ def validate_outline_document(
         warn = node.get("warning")
         if warn is not None and not isinstance(warn, str):
             errors.append(f"entries[{i}].warning must be string or null.")
+
+        italic = node.get("italic")
+        if italic is not None and not isinstance(italic, bool):
+            errors.append(f"entries[{i}].italic must be boolean or null.")
+
+        bold = node.get("bold")
+        if bold is not None and not isinstance(bold, bool):
+            errors.append(f"entries[{i}].bold must be boolean or null.")
+
+        if "color" in node:
+            raw_color = node["color"]
+            if raw_color is not None:
+                if not isinstance(raw_color, (str, list)):
+                    errors.append(
+                        f"entries[{i}].color must be null, '#RRGGBB', or a 3-element numeric array [r, g, b]."
+                    )
+                else:
+                    try:
+                        normalize_bookmark_color(raw_color)
+                    except ValueError as exc:
+                        errors.append(f"entries[{i}].color invalid: {exc}")
 
     return errors
 
@@ -509,6 +625,22 @@ def validate_verification_receipt(receipt: Any) -> list[str]:
         if not isinstance(sa, int) or isinstance(sa, bool) or sa < 0:
             errors.append("Field 'sanitizer_adjustments' must be an integer >= 0.")
 
+    if "styles_preserved" in receipt:
+        sp = receipt["styles_preserved"]
+        if not isinstance(sp, bool):
+            errors.append("Field 'styles_preserved' must be a boolean.")
+
+    if "styled_bookmark_count" in receipt:
+        sbc = receipt["styled_bookmark_count"]
+        if not isinstance(sbc, int) or isinstance(sbc, bool) or sbc < 0:
+            errors.append("Field 'styled_bookmark_count' must be an integer >= 0.")
+        else:
+            abc = receipt.get("actual_bookmark_count")
+            if isinstance(abc, int) and not isinstance(abc, bool) and abc >= 0 and sbc > abc:
+                errors.append(
+                    f"Field 'styled_bookmark_count' ({sbc}) cannot exceed 'actual_bookmark_count' ({abc})."
+                )
+
     pm = receipt.get("page_mode_applied")
     if not isinstance(pm, str):
         errors.append("Field 'page_mode_applied' must be a string.")
@@ -539,5 +671,237 @@ def validate_verification_receipt(receipt: Any) -> list[str]:
             errors.append("PASS receipt cannot have 'integrity_status' == 'CONTENT_DIFF'.")
         if receipt.get("zoom_inherit_valid") is not True:
             errors.append("PASS receipt requires 'zoom_inherit_valid' to be true.")
+        if receipt.get("styles_preserved") is False:
+            errors.append("PASS receipt requires 'styles_preserved' to be true.")
 
     return errors
+
+
+def _normalize_sorted_node_dict(entry: dict[str, Any]) -> dict[str, Any]:
+    """Copy a BookmarkNode preserving optional metadata and compactly normalized styles."""
+    node: dict[str, Any] = {
+        "level": int(entry["level"]),
+        "title": clean_title(str(entry["title"])),
+        "page": int(entry["page"]),
+    }
+    if "printed_page" in entry:
+        node["printed_page"] = entry["printed_page"]
+    if "anchor_verified" in entry:
+        node["anchor_verified"] = entry["anchor_verified"]
+    if "warning" in entry:
+        node["warning"] = entry["warning"]
+    if entry.get("italic") is True:
+        node["italic"] = True
+    if entry.get("bold") is True:
+        node["bold"] = True
+    if entry.get("color") is not None:
+        norm_col = normalize_bookmark_color(entry["color"])
+        if norm_col is not None:
+            node["color"] = norm_col
+    return node
+
+
+def _shift_tree_levels(node: dict[str, Any], delta: int) -> None:
+    node["data"]["level"] = min(10, max(1, int(node["data"]["level"]) + delta))
+    for child in node["children"]:
+        _shift_tree_levels(child, delta)
+
+
+def _sort_and_group_sibling_nodes(
+    nodes: list[dict[str, Any]],
+    *,
+    base_level: int,
+    group_by_letter: bool,
+    letter_prefix: str,
+) -> tuple[list[dict[str, Any]], int]:
+    sorted_nodes = sorted(nodes, key=lambda n: vietnamese_sort_key(n["data"]["title"]))
+    if not group_by_letter:
+        return sorted_nodes, 0
+
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for node in sorted_nodes:
+        b = vietnamese_letter_bucket(node["data"]["title"])
+        buckets.setdefault(b, []).append(node)
+
+    ordered_keys = sorted(buckets.keys(), key=lambda b: (VIETNAMESE_BUCKET_ORDER.get(b, 999), b))
+    grouped_nodes: list[dict[str, Any]] = []
+    for b in ordered_keys:
+        children = buckets[b]
+        for child in children:
+            _shift_tree_levels(child, 1)
+        header_title = f"{letter_prefix}{b}"
+        first_page = int(children[0]["data"]["page"])
+        grouped_nodes.append(
+            {
+                "data": {
+                    "level": base_level,
+                    "title": header_title,
+                    "page": first_page,
+                },
+                "children": children,
+            }
+        )
+    return grouped_nodes, len(grouped_nodes)
+
+
+def sort_outline_document_vietnamese(
+    outline_doc: dict[str, Any],
+    *,
+    group_by_letter: bool = False,
+    target_level: int | None = None,
+    parent_title: str | None = None,
+    letter_prefix: str = "Vần ",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Deterministically sort target sibling groups in a BookmarkOutlineDocument using
+    Vietnamese dictionary collation (FR-007), optionally grouping under letter buckets
+    (e.g. 'Vần A..Y') pointing to each bucket's first sorted child page while preserving
+    100% of subtrees and italic/bold/color styling.
+
+    Returns (sorted_outline_doc, sort_stats_dict).
+    """
+    schema_errors = validate_outline_document(outline_doc)
+    if schema_errors:
+        raise ValueError(f"Tài liệu outline.json không hợp lệ: {'; '.join(schema_errors)}")
+
+    if target_level is not None:
+        if isinstance(target_level, bool) or not isinstance(target_level, int) or not (1 <= target_level <= 10):
+            raise ValueError(f"Tham số --target-level phải là số nguyên trong đoạn 1..10 (nhận được {target_level!r}).")
+
+    raw_entries = outline_doc["entries"]
+    input_count = len(raw_entries)
+
+    # 1. Build hierarchy tree preserving exact subtrees and attributes
+    roots: list[dict[str, Any]] = []
+    stack: list[tuple[int, dict[str, Any]]] = []
+    for raw in raw_entries:
+        nd = {"data": _normalize_sorted_node_dict(raw), "children": []}
+        lvl = int(nd["data"]["level"])
+        while stack and stack[-1][0] >= lvl:
+            stack.pop()
+        if stack:
+            stack[-1][1]["children"].append(nd)
+        else:
+            roots.append(nd)
+        stack.append((lvl, nd))
+
+    groups_sorted = 0
+    letter_buckets_created = 0
+    prefix_str = str(letter_prefix)
+
+    def _apply_to_children_at_level(node: dict[str, Any], wanted_level: int) -> None:
+        nonlocal groups_sorted, letter_buckets_created
+        if node["children"]:
+            if any(int(c["data"]["level"]) == wanted_level for c in node["children"]):
+                node["children"], created = _sort_and_group_sibling_nodes(
+                    node["children"],
+                    base_level=wanted_level,
+                    group_by_letter=group_by_letter,
+                    letter_prefix=prefix_str,
+                )
+                groups_sorted += 1
+                letter_buckets_created += created
+                if _LETTER_BUCKET_HEADER_RE.match(node["data"]["title"]) and node["children"]:
+                    node["data"]["page"] = int(node["children"][0]["data"]["page"])
+                return
+            for child in node["children"]:
+                _apply_to_children_at_level(child, wanted_level)
+
+    needle = clean_title(str(parent_title)).casefold() if (parent_title is not None and str(parent_title).strip()) else ""
+
+    if needle:
+        def _walk_parent_title(nodes: list[dict[str, Any]]) -> None:
+            nonlocal groups_sorted, letter_buckets_created
+            for node in nodes:
+                if needle in clean_title(node["data"]["title"]).casefold():
+                    if target_level is None:
+                        if node["children"]:
+                            base_lvl = min(10, int(node["data"]["level"]) + 1)
+                            node["children"], created = _sort_and_group_sibling_nodes(
+                                node["children"],
+                                base_level=base_lvl,
+                                group_by_letter=group_by_letter,
+                                letter_prefix=prefix_str,
+                            )
+                            groups_sorted += 1
+                            letter_buckets_created += created
+                            if _LETTER_BUCKET_HEADER_RE.match(node["data"]["title"]) and node["children"]:
+                                node["data"]["page"] = int(node["children"][0]["data"]["page"])
+                    else:
+                        _apply_to_children_at_level(node, target_level)
+                else:
+                    _walk_parent_title(node["children"])
+
+        _walk_parent_title(roots)
+    elif target_level is not None:
+        if target_level == 1:
+            if roots:
+                roots, created = _sort_and_group_sibling_nodes(
+                    roots,
+                    base_level=1,
+                    group_by_letter=group_by_letter,
+                    letter_prefix=prefix_str,
+                )
+                groups_sorted += 1
+                letter_buckets_created += created
+        else:
+            for r in roots:
+                _apply_to_children_at_level(r, target_level)
+    else:
+        if len(roots) == 1 and roots[0]["children"]:
+            base_lvl = min(10, int(roots[0]["data"]["level"]) + 1)
+            roots[0]["children"], created = _sort_and_group_sibling_nodes(
+                roots[0]["children"],
+                base_level=base_lvl,
+                group_by_letter=group_by_letter,
+                letter_prefix=prefix_str,
+            )
+            groups_sorted += 1
+            letter_buckets_created += created
+            if _LETTER_BUCKET_HEADER_RE.match(roots[0]["data"]["title"]) and roots[0]["children"]:
+                roots[0]["data"]["page"] = int(roots[0]["children"][0]["data"]["page"])
+        elif roots:
+            roots, created = _sort_and_group_sibling_nodes(
+                roots,
+                base_level=1,
+                group_by_letter=group_by_letter,
+                letter_prefix=prefix_str,
+            )
+            groups_sorted += 1
+            letter_buckets_created += created
+
+    # 2. Flatten pre-order & normalize levels via stack algorithm
+    flat: list[dict[str, Any]] = []
+
+    def _flatten(nodes: list[dict[str, Any]]) -> None:
+        for node in nodes:
+            flat.append(node["data"])
+            _flatten(node["children"])
+
+    _flatten(roots)
+    if flat:
+        norm_lvls = normalize_levels_stack([int(e["level"]) for e in flat])
+        for entry, nl in zip(flat, norm_lvls):
+            entry["level"] = nl
+
+    styled_entry_count = sum(
+        1
+        for e in flat
+        if e.get("italic") is True
+        or e.get("bold") is True
+        or is_non_default_bookmark_color(e.get("color"))
+    )
+
+    sorted_doc = copy.deepcopy(outline_doc)
+    sorted_doc["ordering"] = "alphabetical"
+    sorted_doc["entries"] = flat
+
+    stats = {
+        "ordering": "alphabetical",
+        "group_by_letter": bool(group_by_letter),
+        "input_entry_count": input_count,
+        "output_entry_count": len(flat),
+        "groups_sorted": groups_sorted,
+        "letter_buckets_created": letter_buckets_created,
+        "styled_entry_count": styled_entry_count,
+    }
+    return sorted_doc, stats

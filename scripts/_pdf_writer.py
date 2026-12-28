@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -19,7 +20,18 @@ from typing import Any, Sequence
 import pymupdf
 
 from _pdf_probe import audit_signatures, get_page_labels_safe, get_page_mode, parse_roman
-from _toc_sanitizer import sanitize_entries, validate_outline_document
+from _toc_sanitizer import (
+    VALID_ORDERINGS,
+    is_non_default_bookmark_color,
+    normalize_bookmark_color,
+    sanitize_entries,
+    validate_outline_document,
+)
+from _vn_encoding import (
+    _is_transient_file_lock_error,
+    atomic_replace_with_retry,
+    unlink_with_retry,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -399,19 +411,69 @@ def resolve_output_path(
         idx += 1
 
 
+def _extract_toc_entry_styles(dest: dict[str, Any]) -> dict[str, Any]:
+    """Extract compact non-default italic/bold/color styling from a PyMuPDF TOC dest dict."""
+    styles: dict[str, Any] = {}
+    if dest.get("italic") is True:
+        styles["italic"] = True
+    if dest.get("bold") is True:
+        styles["bold"] = True
+    raw_color = dest.get("color")
+    if is_non_default_bookmark_color(raw_color):
+        styles["color"] = [round(float(c), 4) for c in raw_color]
+    return styles
+
+
+def _colors_equivalent(actual_color: Any, expected_color: Any, *, tol: float = 1e-3) -> bool:
+    """Compare read-back vs expected bookmark RGB color within tol, treating absent and black as equal."""
+
+    def _to_rgb(val: Any) -> tuple[float, float, float] | None:
+        if val is None:
+            return (0.0, 0.0, 0.0)
+        if isinstance(val, str):
+            try:
+                norm = normalize_bookmark_color(val)
+            except ValueError:
+                return None
+            return (norm[0], norm[1], norm[2]) if norm is not None else (0.0, 0.0, 0.0)
+        if isinstance(val, (list, tuple)) and len(val) == 3:
+            try:
+                vals = (float(val[0]), float(val[1]), float(val[2]))
+            except (TypeError, ValueError):
+                return None
+            if any(not math.isfinite(v) for v in vals):
+                return None
+            return vals
+        return None
+
+    act_rgb = _to_rgb(actual_color)
+    exp_rgb = _to_rgb(expected_color)
+    if act_rgb is None or exp_rgb is None:
+        return False
+    return all(abs(a - e) <= tol for a, e in zip(act_rgb, exp_rgb))
+
+
 def _merge_outline_entries(
     existing_toc: list[list[Any]],
     new_entries: list[dict[str, Any]],
     mode: str,
 ) -> list[dict[str, Any]]:
-    """Combine existing outline with new entries per --mode replace|merge|append."""
+    """Combine existing outline with new entries per --mode replace|merge|append,
+    preserving pre-existing italic, bold, and non-default color styling.
+    """
     if mode == "replace" or not existing_toc:
         return new_entries
 
-    existing_nodes = [
-        {"level": int(lvl), "title": str(title), "page": int(pg)}
-        for lvl, title, pg in existing_toc
-    ]
+    existing_nodes: list[dict[str, Any]] = []
+    for item in existing_toc:
+        node: dict[str, Any] = {
+            "level": int(item[0]),
+            "title": str(item[1]),
+            "page": int(item[2]),
+        }
+        if len(item) >= 4 and isinstance(item[3], dict):
+            node.update(_extract_toc_entry_styles(item[3]))
+        existing_nodes.append(node)
 
     if mode == "append":
         return existing_nodes + new_entries
@@ -522,6 +584,8 @@ def verify_written_pdf(
     bounds_valid = True
     zoom_inherit_valid = True
     exact_match = actual_count == expected_count
+    styles_preserved = actual_count == expected_count
+    styled_bookmark_count = 0
 
     for idx, item in enumerate(readback_full):
         lvl = int(item[0])
@@ -536,10 +600,27 @@ def verify_written_pdf(
         if float(dest.get("zoom", 0.0)) != 0.0:
             zoom_inherit_valid = False
 
+        act_italic = bool(dest.get("italic", False))
+        act_bold = bool(dest.get("bold", False))
+        act_color = dest.get("color")
+        if act_italic or act_bold or is_non_default_bookmark_color(act_color):
+            styled_bookmark_count += 1
+
         if idx < expected_count:
-            exp_lvl, exp_title, exp_pg = expected_toc[idx]
-            if (lvl, title, pg) != (int(exp_lvl), str(exp_title), int(exp_pg)):
+            exp_item = expected_toc[idx]
+            exp_lvl, exp_title, exp_pg = int(exp_item[0]), str(exp_item[1]), int(exp_item[2])
+            if (lvl, title, pg) != (exp_lvl, exp_title, exp_pg):
                 exact_match = False
+            exp_dest = exp_item[3] if len(exp_item) >= 4 and isinstance(exp_item[3], dict) else {}
+            exp_italic = bool(exp_dest.get("italic", False))
+            exp_bold = bool(exp_dest.get("bold", False))
+            exp_color = exp_dest.get("color")
+            if (
+                act_italic != exp_italic
+                or act_bold != exp_bold
+                or not _colors_equivalent(act_color, exp_color, tol=1e-3)
+            ):
+                styles_preserved = False
 
     encryption_preserved = (not expect_encrypted) or out_is_encrypted
     if baseline_snapshot is not None:
@@ -559,6 +640,7 @@ def verify_written_pdf(
         and nfc_clean
         and bounds_valid
         and zoom_inherit_valid
+        and styles_preserved
         and encryption_preserved
         and content_integrity_valid
         and integrity_status in ("IDENTICAL", "RECOMPRESSED")
@@ -581,6 +663,8 @@ def verify_written_pdf(
             out_warnings.append("Phát hiện đích trang ngoài phạm vi hợp lệ.")
         if not zoom_inherit_valid:
             out_warnings.append("Phát hiện đích trang không có zoom == 0.")
+        if not styles_preserved:
+            out_warnings.append("Phát hiện sai lệch hoặc thất thoát thuộc tính kiểu chữ/màu sắc bookmark sau khi ghi.")
         if not encryption_preserved:
             out_warnings.append("Phát hiện tệp đầu ra bị mất lớp mã hóa dù đang ở chế độ bảo toàn mã hóa.")
         for diff_msg in integrity_diffs[:10]:
@@ -602,6 +686,8 @@ def verify_written_pdf(
         "nfc_clean": nfc_clean,
         "bounds_valid": bounds_valid,
         "zoom_inherit_valid": zoom_inherit_valid,
+        "styles_preserved": styles_preserved,
+        "styled_bookmark_count": styled_bookmark_count,
         "content_integrity_valid": content_integrity_valid,
         "integrity_status": integrity_status,
         "collapse_level_applied": collapse_level_applied,
@@ -630,6 +716,8 @@ def apply_outline_to_pdf(
     password: str | None = None,
     collapse_level: str | int = "auto",
     protected_paths: Sequence[Path] = (),
+    cleaned_entries_out: list[dict[str, Any]] | None = None,
+    ordering: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Sanitize outline, enforce all safety gates, write atomically, and round-trip verify.
 
@@ -655,6 +743,8 @@ def apply_outline_to_pdf(
             password=password,
             collapse_level=collapse_level,
             protected_paths=protected_paths,
+            cleaned_entries_out=cleaned_entries_out,
+            ordering=ordering,
         )
     finally:
         if not getattr(doc, "is_closed", False):
@@ -680,6 +770,8 @@ def _apply_outline_to_pdf_impl(
     password: str | None = None,
     collapse_level: str | int = "auto",
     protected_paths: Sequence[Path] = (),
+    cleaned_entries_out: list[dict[str, Any]] | None = None,
+    ordering: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     warnings: list[str] = []
 
@@ -803,9 +895,19 @@ def _apply_outline_to_pdf_impl(
             "details": {},
         }
 
-    # 5. Sanitize entries + handle merge/append + legal budget & max_depth
+    # 5. Sanitize entries + handle merge/append + legal budget & max_depth + ordering
+    effective_ordering = ordering if ordering is not None else str(outline_doc.get("ordering") or "physical_page")
+    if effective_ordering not in VALID_ORDERINGS:
+        return 2, {
+            "status": "ERROR",
+            "error_code": "INVALID_INPUT",
+            "exit_code": 2,
+            "message": f"Chế độ thứ tự --ordering không hợp lệ ({effective_ordering!r}); cần một trong {sorted(VALID_ORDERINGS)}.",
+            "details": {"ordering": effective_ordering},
+        }
+
     page_count_before = doc.page_count
-    existing_toc = doc.get_toc(simple=True) or []
+    existing_toc = doc.get_toc(simple=False) or []
     raw_entries = list(outline_doc.get("entries", []))
 
     merged_entries = _merge_outline_entries(existing_toc, raw_entries, mode)
@@ -815,6 +917,7 @@ def _apply_outline_to_pdf_impl(
         page_count=page_count_before,
         max_depth=max_depth,
         legal_budget=budget_param,
+        ordering=effective_ordering,
     )
     if not cleaned_entries:
         return 2, {
@@ -825,6 +928,9 @@ def _apply_outline_to_pdf_impl(
             "details": san_stats,
         }
 
+    if cleaned_entries_out is not None:
+        cleaned_entries_out[:] = copy.deepcopy(cleaned_entries)
+
     if existing_toc and mode == "replace":
         warnings.append(f"Đã thay thế cây bookmark cũ ({len(existing_toc)} mục) bằng cây mới.")
     if san_stats.get("legal_budget_capped"):
@@ -832,7 +938,30 @@ def _apply_outline_to_pdf_impl(
             f"Đã rút gọn ở cấp trên Điều do vượt ngân sách nút pháp luật (bỏ qua {san_stats['omitted_articles']} Điều)."
         )
 
-    toc_list = [[e["level"], e["title"], e["page"]] for e in cleaned_entries]
+    toc_list: list[list[Any]] = []
+    for e in cleaned_entries:
+        lvl = int(e["level"])
+        title = str(e["title"])
+        pg = int(e["page"])
+        is_italic = e.get("italic") is True
+        is_bold = e.get("bold") is True
+        raw_col = e.get("color")
+        has_color = is_non_default_bookmark_color(raw_col)
+        if is_italic or is_bold or has_color:
+            dest_dict: dict[str, Any] = {
+                "kind": pymupdf.LINK_GOTO,
+                "page": pg - 1,
+                "zoom": 0.0,
+            }
+            if is_italic:
+                dest_dict["italic"] = True
+            if is_bold:
+                dest_dict["bold"] = True
+            if has_color:
+                dest_dict["color"] = tuple(float(c) for c in raw_col)
+            toc_list.append([lvl, title, pg, dest_dict])
+        else:
+            toc_list.append([lvl, title, pg])
     try:
         effective_collapse = resolve_collapse_level(collapse_level, toc_list)
     except ValueError as exc:
@@ -868,10 +997,7 @@ def _apply_outline_to_pdf_impl(
         doc.save(str(tmp_out), **save_kwargs)
     except Exception as exc:
         if tmp_out.exists():
-            try:
-                tmp_out.unlink()
-            except OSError:
-                pass
+            unlink_with_retry(tmp_out)
         if preserve_encryption:
             return 3, {
                 "status": "ERROR",
@@ -897,10 +1023,7 @@ def _apply_outline_to_pdf_impl(
     # Guard against silent encryption stripping before replacing target/source file (T037)
     if preserve_encryption and not _is_pdf_encrypted_file(tmp_out):
         if tmp_out.exists():
-            try:
-                tmp_out.unlink()
-            except OSError:
-                pass
+            unlink_with_retry(tmp_out)
         return 3, {
             "status": "ERROR",
             "error_code": "AUTH_OR_PERMISSION_BLOCKED",
@@ -920,10 +1043,7 @@ def _apply_outline_to_pdf_impl(
                 raise OSError("Xác thực SHA-256 tệp sao lưu .bak.pdf thất bại.")
         except Exception as exc:
             if tmp_out.exists():
-                try:
-                    tmp_out.unlink()
-                except OSError:
-                    pass
+                unlink_with_retry(tmp_out)
             return 5, {
                 "status": "ERROR",
                 "error_code": "FILE_LOCKED",
@@ -933,20 +1053,19 @@ def _apply_outline_to_pdf_impl(
             }
 
     try:
-        os.replace(str(tmp_out), str(out_path))
-    except PermissionError as exc:
+        atomic_replace_with_retry(tmp_out, out_path)
+    except OSError as exc:
         if tmp_out.exists():
-            try:
-                tmp_out.unlink()
-            except OSError:
-                pass
-        return 5, {
-            "status": "ERROR",
-            "error_code": "FILE_LOCKED",
-            "exit_code": 5,
-            "message": f"Tệp đích '{out_path.name}' đang bị khóa ghi (có thể đang mở trên trình đọc PDF). Vui lòng đóng tệp rồi thử lại hoặc đổi tên đầu ra.",
-            "details": {"output_pdf": str(out_path), "os_error": str(exc)},
-        }
+            unlink_with_retry(tmp_out)
+        if _is_transient_file_lock_error(exc):
+            return 5, {
+                "status": "ERROR",
+                "error_code": "FILE_LOCKED",
+                "exit_code": 5,
+                "message": f"Tệp đích '{out_path.name}' đang bị khóa ghi (có thể đang mở trên trình đọc PDF). Vui lòng đóng tệp rồi thử lại hoặc đổi tên đầu ra.",
+                "details": {"output_pdf": str(out_path), "os_error": str(exc)},
+            }
+        raise
 
     # 8. Mandatory 100% all-pages round-trip verification
     receipt, passed = verify_written_pdf(

@@ -6,10 +6,14 @@ Implements TextLayerHealth fields per specs/001-auto-pdf-bookmark/data-model.md.
 
 from __future__ import annotations
 
+import errno
+import os
 import re
 import statistics
+import time
 import unicodedata
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
 import pymupdf
 
@@ -306,6 +310,195 @@ def clean_title(text: str) -> str:
     s = re.sub(r"\s{2,}", " ", s).strip()
     s = re.sub(rf"\s*(?:\.{{2,}}|\u2026+|[{_SCANNER_BULLET_CHARS}]+)\s*$", "", s).strip()
     return unicodedata.normalize("NFC", s)
+
+
+# Deterministic Vietnamese dictionary collation tables (FR-007)
+_VN_PRIMARY_SEQUENCE = (
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "a", "ă", "â", "b", "c", "d", "đ", "e", "ê", "f",
+    "g", "h", "i", "j", "k", "l", "m", "n", "o", "ô",
+    "ơ", "p", "q", "r", "s", "t", "u", "ư", "v", "w",
+    "x", "y", "z",
+)
+_VN_PRIMARY_RANK: dict[str, int] = {ch: idx for idx, ch in enumerate(_VN_PRIMARY_SEQUENCE)}
+
+_VN_VOWEL_TONES: dict[str, tuple[str, ...]] = {
+    "a": ("a", "à", "ả", "ã", "á", "ạ"),
+    "ă": ("ă", "ằ", "ẳ", "ẵ", "ắ", "ặ"),
+    "â": ("â", "ầ", "ẩ", "ẫ", "ấ", "ậ"),
+    "e": ("e", "è", "ẻ", "ẽ", "é", "ẹ"),
+    "ê": ("ê", "ề", "ể", "ễ", "ế", "ệ"),
+    "i": ("i", "ì", "ỉ", "ĩ", "í", "ị"),
+    "o": ("o", "ò", "ỏ", "õ", "ó", "ọ"),
+    "ô": ("ô", "ồ", "ổ", "ỗ", "ố", "ộ"),
+    "ơ": ("ơ", "ờ", "ở", "ỡ", "ớ", "ợ"),
+    "u": ("u", "ù", "ủ", "ũ", "ú", "ụ"),
+    "ư": ("ư", "ừ", "ử", "ữ", "ứ", "ự"),
+    "y": ("y", "ỳ", "ỷ", "ỹ", "ý", "ỵ"),
+}
+
+# Maps lowercase NFC char -> (primary_rank, tone_rank, uppercase_bucket)
+_VN_CHAR_COLLATE: dict[str, tuple[int, int, str]] = {}
+for _ch, _rank in _VN_PRIMARY_RANK.items():
+    _bucket = "#" if _ch.isdigit() else _ch.upper()
+    _VN_CHAR_COLLATE[_ch] = (_rank, 0, _bucket)
+for _base, _forms in _VN_VOWEL_TONES.items():
+    _base_rank = _VN_PRIMARY_RANK[_base]
+    _base_bucket = _base.upper()
+    for _tone_rank, _form in enumerate(_forms):
+        _VN_CHAR_COLLATE[_form] = (_base_rank, _tone_rank, _base_bucket)
+
+VIETNAMESE_BUCKET_ORDER: dict[str, int] = {
+    ch.upper(): idx for idx, ch in enumerate(_VN_PRIMARY_SEQUENCE[10:])
+}
+VIETNAMESE_BUCKET_ORDER["#"] = len(VIETNAMESE_BUCKET_ORDER)
+
+_VN_WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _split_headword_qualifier(cleaned_nfc: str) -> tuple[str, str]:
+    """Split a clean NFC title into (primary_headword, parenthetical_qualifier) at the first '('
+    that follows at least one alphanumeric character so base headwords with '(rễ)' sort before compounds.
+    """
+    for idx, ch in enumerate(cleaned_nfc):
+        if ch == "(" and any(c.isalnum() for c in cleaned_nfc[:idx]):
+            return cleaned_nfc[:idx].strip(), cleaned_nfc[idx + 1 :].strip()
+    return cleaned_nfc, ""
+
+
+def _encode_vn_words(segment: str) -> tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]:
+    words = _VN_WORD_TOKEN_RE.findall(segment.lower())
+    encoded: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    for word in words:
+        prim: list[int] = []
+        tones: list[int] = []
+        for ch in word:
+            entry = _VN_CHAR_COLLATE.get(ch)
+            if entry is not None:
+                prim.append(entry[0])
+                tones.append(entry[1])
+            else:
+                prim.append(1000 + ord(ch))
+                tones.append(0)
+        encoded.append((tuple(prim), tuple(tones)))
+    return tuple(encoded)
+
+
+def vietnamese_sort_key(
+    title: str,
+) -> tuple[
+    tuple[tuple[tuple[int, ...], tuple[int, ...]], ...],
+    tuple[tuple[tuple[int, ...], tuple[int, ...]], ...],
+    str,
+]:
+    """Deterministic Vietnamese dictionary collation key (FR-007).
+
+    Normalizes to NFC, splits primary headword before parenthetical qualifiers '(',
+    and compares word-by-word using Vietnamese alphabet order (0..9 < a < ă < â ... d < đ ... u < ư ... z)
+    and tone hierarchy (ngang < huyền < hỏi < ngã < sắc < nặng).
+    """
+    cleaned = clean_title(str(title or ""))
+    headword, qualifier = _split_headword_qualifier(cleaned)
+    return (
+        _encode_vn_words(headword),
+        _encode_vn_words(qualifier),
+        cleaned.casefold(),
+    )
+
+
+def vietnamese_letter_bucket(title: str) -> str:
+    """Return the Vietnamese primary letter bucket ('A', 'Ă', 'Â', ..., 'D', 'Đ', ..., 'Z', or '#')
+    derived from the first alphanumeric character of the title's headword (stripping tone marks
+    while preserving diacritic letters Ă, Â, Đ, Ê, Ô, Ơ, Ư).
+    """
+    cleaned = clean_title(str(title or ""))
+    headword, _ = _split_headword_qualifier(cleaned)
+    for ch in headword:
+        if ch.isalnum():
+            low = ch.lower()
+            entry = _VN_CHAR_COLLATE.get(low)
+            if entry is not None:
+                return entry[2]
+            return ch.upper() if ch.isalpha() else "#"
+    return "#"
+
+
+# Bounded transient Windows cloud-sync/antivirus file-lock retry policy (FR-010 / data-model.md)
+DEFAULT_REPLACE_RETRY_DELAYS: tuple[float, ...] = (0.15, 0.30, 0.60, 1.00, 1.50)
+DEFAULT_UNLINK_RETRY_DELAYS: tuple[float, ...] = (0.10, 0.25, 0.50)
+RETRYABLE_LOCK_WINERRORS: frozenset[int] = frozenset({5, 32})
+RETRYABLE_LOCK_ERRNOS: frozenset[int] = frozenset({errno.EACCES, errno.EBUSY})
+
+
+def _is_transient_file_lock_error(exc: OSError) -> bool:
+    """Return True iff exc represents a transient Windows/POSIX sharing or access-denied lock."""
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "winerror", None) in RETRYABLE_LOCK_WINERRORS:
+        return True
+    if getattr(exc, "errno", None) in RETRYABLE_LOCK_ERRNOS:
+        return True
+    return False
+
+
+def atomic_replace_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    delays: Sequence[float] = DEFAULT_REPLACE_RETRY_DELAYS,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> int:
+    """Atomically replace dst with src via os.replace, retrying bounded transient lock errors.
+
+    Invokes os.replace via module attribute lookup (never `from os import replace`)
+    so monkeypatch.setattr(os, "replace", ...) works cleanly. Adds 0 sleeps on unlocked paths.
+    Returns the number of retries performed.
+    """
+    src_str = str(src)
+    dst_str = str(dst)
+    retries = 0
+    for delay in delays:
+        try:
+            os.replace(src_str, dst_str)
+            return retries
+        except OSError as exc:
+            if not _is_transient_file_lock_error(exc):
+                raise
+            retries += 1
+            (sleep_fn if sleep_fn is not None else time.sleep)(delay)
+    os.replace(src_str, dst_str)
+    return retries
+
+
+def unlink_with_retry(
+    path: Path | str,
+    *,
+    delays: Sequence[float] = DEFAULT_UNLINK_RETRY_DELAYS,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> bool:
+    """Delete a temporary file via os.unlink with bounded retry for transient AV/cloud locks.
+
+    Treats FileNotFoundError as already cleaned (returns True). Returns False without
+    raising if the file remains locked or encounters a non-lock OSError.
+    """
+    path_str = str(path)
+    for delay in delays:
+        try:
+            os.unlink(path_str)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            if not _is_transient_file_lock_error(exc):
+                return False
+            (sleep_fn if sleep_fn is not None else time.sleep)(delay)
+    try:
+        os.unlink(path_str)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def _is_safe_script_char(ch: str) -> bool:

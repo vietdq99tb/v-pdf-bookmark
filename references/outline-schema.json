@@ -40,6 +40,31 @@
         "warning": {
           "type": ["string", "null"],
           "description": "Optional human-readable warning flagging uncertain page match, offset disagreement, or hierarchy anomaly."
+        },
+        "italic": {
+          "type": ["boolean", "null"],
+          "description": "Optional ISO 32000-1 Table 153 outline item italic flag (/F bit 1)."
+        },
+        "bold": {
+          "type": ["boolean", "null"],
+          "description": "Optional ISO 32000-1 Table 153 outline item bold flag (/F bit 2)."
+        },
+        "color": {
+          "description": "Optional ISO 32000-1 Table 153 outline item RGB color (/C [r g b]) as normalized 0..1 array or '#RRGGBB' hex string.",
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+            {
+              "type": "array",
+              "prefixItems": [
+                { "type": "number", "minimum": 0, "maximum": 1 },
+                { "type": "number", "minimum": 0, "maximum": 1 },
+                { "type": "number", "minimum": 0, "maximum": 1 }
+              ],
+              "minItems": 3,
+              "maxItems": 3
+            }
+          ]
         }
       }
     },
@@ -99,6 +124,12 @@
           "type": ["boolean", "null"],
           "description": "Optional pre-computed 1-shot eligibility flag (always false when chunked is true or extraction_tier is body_headings, scanned_short, or opt_in_ocr)."
         },
+        "ordering": {
+          "type": "string",
+          "enum": ["physical_page", "alphabetical", "custom"],
+          "default": "physical_page",
+          "description": "Declared outline ordering intent; 'alphabetical' or 'custom' suppresses non-monotonic page-jump hierarchy warnings."
+        },
         "entries": {
           "type": "array",
           "minItems": 1,
@@ -145,6 +176,15 @@
         "nfc_clean": { "type": "boolean" },
         "bounds_valid": { "type": "boolean" },
         "zoom_inherit_valid": { "type": "boolean" },
+        "styles_preserved": {
+          "type": "boolean",
+          "description": "True iff 100% of read-back bookmark nodes preserve expected italic, bold, and RGB color attributes within 1e-3 channel tolerance."
+        },
+        "styled_bookmark_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of output bookmark nodes carrying non-default italic, bold, or color styling."
+        },
         "content_integrity_valid": {
           "type": "boolean",
           "description": "True iff 100% of pages' decoded content streams, geometry/rotation, links, widgets, and document-level /PageLabels, embedded files, and encryption state match pre-save snapshot."
@@ -163,7 +203,7 @@
         "hierarchy_warnings": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "Non-blocking warnings for child-before-parent or backward-sibling page ordering."
+          "description": "Non-blocking warnings for child-before-parent or backward-sibling page ordering (suppressed when ordering is alphabetical or custom)."
         },
         "warnings": {
           "type": "array",

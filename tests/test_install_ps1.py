@@ -500,7 +500,14 @@ class TestSkillMdContract:
             assert prop in receipt_def["properties"], f"Missing VerificationReceipt schema property: {prop}"
         contract_schema = REPO_ROOT / "specs" / "003-v110-ecosystem-upgrades" / "contracts" / "outline-schema.json"
         if contract_schema.is_file():
-            assert raw_schema == contract_schema.read_bytes()
+            # Strictly additive forward compatibility: all v1.1.0 schema definitions & properties preserved
+            v110_schema = json.loads(contract_schema.read_text(encoding="utf-8"))
+            for def_name, def_obj in v110_schema["$defs"].items():
+                assert def_name in schema_data["$defs"]
+                assert set(def_obj.get("required", [])) <= set(schema_data["$defs"][def_name].get("required", []))
+                assert set(def_obj.get("properties", {}).keys()) <= set(
+                    schema_data["$defs"][def_name].get("properties", {}).keys()
+                )
 
         # Verify pdf-edge-cases.md v1.1.0 guidance (FR-002, FR-009)
         edge_cases_md = (REPO_ROOT / "references" / "pdf-edge-cases.md").read_text(encoding="utf-8")
@@ -681,18 +688,25 @@ class TestSkillMdContract:
                 f"references/vietnamese-patterns.md missing v1.2.0 US4 Level-4+ guidance: {req}"
             )
 
-        # 3. pyproject.toml version 1.2.0 & pymupdf sole core dependency
-        assert 'version = "1.2.0"' in pyproject_text
+        # 3. pyproject.toml version >= 1.2.0 & pymupdf sole core dependency
+        assert ('version = "1.2.0"' in pyproject_text) or ('version = "1.3.0"' in pyproject_text)
         assert '"pymupdf>=1.24"' in pyproject_text
         assert "pillow" not in pyproject_text.lower()
 
-        # 4. Byte-for-byte schema parity with specs/004-qa-tc02-v120-upgrades/contracts/outline-schema.json
+        # 4. Additive schema backward compatibility with specs/004-qa-tc02-v120-upgrades/contracts/outline-schema.json
         ref_schema = (REPO_ROOT / "references" / "outline-schema.json").read_bytes()
         v120_contract_schema = (
             REPO_ROOT / "specs" / "004-qa-tc02-v120-upgrades" / "contracts" / "outline-schema.json"
         )
         if v120_contract_schema.is_file():
-            assert ref_schema == v120_contract_schema.read_bytes()
+            cur_schema = json.loads(ref_schema.decode("utf-8"))
+            v120_schema = json.loads(v120_contract_schema.read_text(encoding="utf-8"))
+            for def_name, def_obj in v120_schema["$defs"].items():
+                assert def_name in cur_schema["$defs"]
+                assert set(def_obj.get("required", [])) <= set(cur_schema["$defs"][def_name].get("required", []))
+                assert set(def_obj.get("properties", {}).keys()) <= set(
+                    cur_schema["$defs"][def_name].get("properties", {}).keys()
+                )
 
         # 5. scripts/install.ps1 -LiteralPath sync produces exact 13 runtime files
         ps_exe = _find_powershell()
@@ -718,6 +732,147 @@ class TestSkillMdContract:
         receipt = json.loads(proc.stdout.strip())
         assert receipt["status"] == "OK"
         assert receipt["files_copied"] == 13
+
+    def test_v130_packaging_schema_parity_and_documentation_contracts(
+        self, tmp_path: Path
+    ) -> None:
+        """T028 (US4 / FR-009, FR-013, FR-014, FR-015, SC-006, SC-007): Verify pyproject.toml
+        version 1.3.0 + sole core dep pymupdf>=1.24, byte-for-byte outline-schema.json parity
+        with 005 contract, v1.3.0 + legacy contracts across SKILL.md, vietnamese-patterns.md,
+        pdf-edge-cases.md, README.md/README.vi.md, and exact 13/13 runtime file sync via -LiteralPath.
+        """
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        assert 'version = "1.3.0"' in pyproject_text
+        assert '"pymupdf>=1.24"' in pyproject_text
+        assert "pillow" not in pyproject_text.lower()
+
+        # Byte-for-byte schema parity with specs/005-qa-tc03-v130-upgrades/contracts/outline-schema.json
+        ref_schema_bytes = (REPO_ROOT / "references" / "outline-schema.json").read_bytes()
+        assert not ref_schema_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in ref_schema_bytes
+        v130_contract_schema = (
+            REPO_ROOT / "specs" / "005-qa-tc03-v130-upgrades" / "contracts" / "outline-schema.json"
+        )
+        if v130_contract_schema.is_file():
+            assert ref_schema_bytes == v130_contract_schema.read_bytes()
+
+        schema_data = json.loads(ref_schema_bytes.decode("utf-8"))
+        node_props = schema_data["$defs"]["BookmarkNode"]["properties"]
+        assert {"italic", "bold", "color"} <= set(node_props.keys())
+        doc_props = schema_data["$defs"]["BookmarkOutlineDocument"]["properties"]
+        assert "ordering" in doc_props
+        assert set(doc_props["ordering"]["enum"]) == {"physical_page", "alphabetical", "custom"}
+        rcpt_props = schema_data["$defs"]["VerificationReceipt"]["properties"]
+        assert {"styles_preserved", "styled_bookmark_count"} <= set(rcpt_props.keys())
+
+        # SKILL.md v1.3.0 additions (UTF-8 no BOM, LF, 0 import fitz, 0 python3 )
+        skill_bytes = SKILL_MD.read_bytes()
+        assert not skill_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in skill_bytes
+        skill_text = skill_bytes.decode("utf-8")
+        assert "import fitz" not in skill_text
+        assert "python3 " not in skill_text
+        for token in (
+            "italic",
+            "bold",
+            "color",
+            "#RRGGBB",
+            "styles_preserved",
+            "detected_ordering",
+            "sort-outline",
+            "--ordering",
+            "alphabetical",
+            "Ba kích (rễ)",
+            "Ba kích nhục",
+            "OneDrive",
+            "FILE_LOCKED",
+        ):
+            assert token in skill_text, f"SKILL.md missing v1.3.0 contract token: {token}"
+
+        # references/vietnamese-patterns.md Section 3.3 explicit A-Z index exception
+        patterns_bytes = VN_PATTERNS_MD.read_bytes()
+        assert not patterns_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in patterns_bytes
+        patterns_text = patterns_bytes.decode("utf-8")
+        for token in (
+            "sort-outline",
+            "--group-by-letter",
+            "Ba kích (rễ)",
+            "Ba kích nhục",
+            '"italic": true',
+            "alphabetical",
+        ):
+            assert token in patterns_text, f"references/vietnamese-patterns.md missing v1.3.0 token: {token}"
+
+        # references/pdf-edge-cases.md transient lock retry + IUPAC + systemic vs localized gap
+        edge_path = REPO_ROOT / "references" / "pdf-edge-cases.md"
+        edge_bytes = edge_path.read_bytes()
+        assert not edge_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in edge_bytes
+        edge_text = edge_bytes.decode("utf-8")
+        for token in (
+            "OneDrive",
+            "Google DriveFS",
+            "Defender",
+            "FILE_LOCKED",
+            "all-rac-",
+            "rac-",
+            "meso-",
+            "25%",
+            "localized_large_gap",
+            "ux_flags",
+        ):
+            assert token in edge_text, f"references/pdf-edge-cases.md missing v1.3.0 token: {token}"
+
+        # Bilingual README.md and README.vi.md updated to v1.3.0 with all 7 CLI subcommands
+        for readme_name in ("README.md", "README.vi.md"):
+            rb = (REPO_ROOT / readme_name).read_bytes()
+            assert not rb.startswith(b"\xef\xbb\xbf"), f"{readme_name} must not have BOM"
+            assert b"\r\n" not in rb, f"{readme_name} must use LF"
+            rt = rb.decode("utf-8")
+            assert "1.3.0" in rt, f"{readme_name} missing version 1.3.0"
+            for subcmd in (
+                "probe",
+                "inspect-toc",
+                "render-pages",
+                "verify-anchors",
+                "stitch-chunks",
+                "sort-outline",
+                "apply",
+            ):
+                assert f"`{subcmd}`" in rt, f"{readme_name} missing CLI subcommand `{subcmd}`"
+
+        # Exact 13/13 runtime file sync via scripts/install.ps1 -LiteralPath
+        ps_exe = _find_powershell()
+        target_dir = tmp_path / "Đóng gói [Skill v1.3.0]" / "v-pdf-bookmark"
+        proc = subprocess.run(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(INSTALL_PS1),
+                "-TargetDir",
+                str(target_dir),
+                "-Clean",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        receipt = json.loads(proc.stdout.strip())
+        assert receipt["status"] == "OK"
+        assert receipt["files_copied"] == 13
+        actual_files = sorted(
+            str(p.relative_to(target_dir)).replace("\\", "/")
+            for p in target_dir.rglob("*")
+            if p.is_file()
+        )
+        assert len(actual_files) == 13
+
 
 
 

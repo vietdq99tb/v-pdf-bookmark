@@ -66,7 +66,8 @@ if str(_SCRIPT_DIR) not in sys.path:
 from _chunk_stitcher import stitch_chunks, verify_anchors, verify_outline_entries
 from _pdf_probe import build_probe_manifest, inspect_existing_toc, render_pages
 from _pdf_writer import apply_outline_to_pdf, recalibrate_outline_pages
-from _toc_sanitizer import validate_outline_document
+from _toc_sanitizer import sort_outline_document_vietnamese, validate_outline_document
+from _vn_encoding import atomic_replace_with_retry, unlink_with_retry
 
 # Standard CLI exit codes per contracts/cli-contract.md
 EXIT_OK = 0
@@ -90,14 +91,19 @@ def read_json_utf8(path: Path | str) -> Any:
 
 
 def write_json_utf8(path: Path | str, payload: Any) -> None:
-    """Write formatted UTF-8 JSON without BOM atomically via temp file."""
+    """Write formatted UTF-8 JSON without BOM atomically via temp file with bounded lock retry."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}")
-    with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp_path, target)
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        atomic_replace_with_retry(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            unlink_with_retry(tmp_path)
+        raise
 
 
 def sha256_file(path: Path | str) -> str:
@@ -573,6 +579,7 @@ def _handle_probe(args: argparse.Namespace) -> int:
             "encryption_audit": manifest["encryption_audit"],
             "existing_toc": {
                 "status": manifest["existing_toc"]["status"],
+                "detected_ordering": manifest["existing_toc"].get("detected_ordering", "physical_page"),
                 "count": manifest["existing_toc"]["count"],
                 "quality_flags": manifest["existing_toc"].get("quality_flags", []),
                 "ux_flags": manifest["existing_toc"].get("ux_flags", []),
@@ -624,6 +631,7 @@ def _handle_inspect_toc(args: argparse.Namespace) -> int:
                 "out_file": str(Path(args.out).resolve()),
                 "export_outline_file": str(Path(args.export_outline).resolve()) if args.export_outline else None,
                 "existing_toc_status": ar["status"],
+                "detected_ordering": ar.get("detected_ordering", "physical_page"),
                 "count": ar["count"],
                 "max_depth": ar["max_depth"],
                 "quality_flags": ar["quality_flags"],
@@ -835,7 +843,79 @@ def _handle_stitch_chunks(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _handle_sort_outline(args: argparse.Namespace) -> int:
+    try:
+        target_level_val = _parse_bounded_int(
+            args.target_level,
+            "--target-level",
+            min_value=1,
+            max_value=10,
+            allow_none=True,
+        )
+    except ValueError as exc:
+        return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, str(exc))
+
+    in_path = Path(args.in_file)
+    try:
+        outline_doc = read_json_utf8(in_path)
+    except (OSError, json.JSONDecodeError) as exc:
+        return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, f"Lỗi đọc tệp outline.json đầu vào: {exc}")
+
+    schema_errors = validate_outline_document(outline_doc)
+    if schema_errors:
+        return emit_error(
+            "INVALID_INPUT",
+            EXIT_INVALID_INPUT,
+            "Tệp outline.json đầu vào không hợp lệ theo lược đồ.",
+            {"errors": schema_errors},
+        )
+
+    try:
+        sorted_doc, sort_stats = sort_outline_document_vietnamese(
+            outline_doc,
+            group_by_letter=bool(args.group_by_letter),
+            target_level=target_level_val,
+            parent_title=args.parent_title,
+            letter_prefix=args.letter_prefix,
+        )
+    except ValueError as exc:
+        return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, str(exc))
+
+    out_path = Path(args.out)
+    try:
+        write_json_utf8(out_path, sorted_doc)
+    except OSError as exc:
+        return emit_error("FILE_LOCKED", EXIT_FILE_LOCKED, f"Không thể ghi tệp outline đã sắp xếp: {exc}")
+
+    emit_json(
+        {
+            "status": "OK",
+            "in_file": str(in_path.resolve()),
+            "out_file": str(out_path.resolve()),
+            "ordering": sort_stats["ordering"],
+            "group_by_letter": sort_stats["group_by_letter"],
+            "input_entry_count": sort_stats["input_entry_count"],
+            "output_entry_count": sort_stats["output_entry_count"],
+            "groups_sorted": sort_stats["groups_sorted"],
+            "letter_buckets_created": sort_stats["letter_buckets_created"],
+            "styled_entry_count": sort_stats["styled_entry_count"],
+        }
+    )
+    return EXIT_OK
+
+
 def _handle_apply(args: argparse.Namespace) -> int:
+    parsed_ordering: str | None = None
+    if args.ordering is not None:
+        try:
+            parsed_ordering = _parse_enum_option(
+                args.ordering,
+                "--ordering",
+                ("physical_page", "alphabetical", "custom"),
+            )
+        except ValueError as exc:
+            return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, str(exc))
+
     pdf_path = Path(args.pdf)
     pw = resolve_password(args.password_env)
     doc, enc_audit, err_code, err_msg = open_and_authenticate_pdf(pdf_path, pw)
@@ -861,6 +941,16 @@ def _handle_apply(args: argparse.Namespace) -> int:
             return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, str(exc))
 
     src_sha = sha256_file(pdf_path)
+    effective_ordering = (
+        parsed_ordering
+        if parsed_ordering is not None
+        else (
+            outline_doc.get("ordering")
+            if isinstance(outline_doc, dict) and isinstance(outline_doc.get("ordering"), str)
+            else "physical_page"
+        )
+    )
+    persisted_entries: list[dict[str, Any]] = []
     exit_code, payload = apply_outline_to_pdf(
         doc,
         source_pdf=pdf_path,
@@ -879,14 +969,22 @@ def _handle_apply(args: argparse.Namespace) -> int:
         password=pw,
         collapse_level=args.collapse_level,
         protected_paths=[Path(args.outline)],
+        cleaned_entries_out=persisted_entries,
+        ordering=parsed_ordering,
     )
 
     if exit_code == EXIT_OK:
         if not args.in_place:
-            # Persist active outline into %TEMP%\v-pdf-bookmark\<sha256_8>\outline.json for 1-turn edits
+            # Persist active sanitized outline (preserving italic/bold/color, ordering, merge/append, and recalibrate)
+            # into %TEMP%\v-pdf-bookmark\<sha256_8>\outline.json for 1-turn edits
             try:
+                cached_outline = dict(outline_doc)
+                if persisted_entries:
+                    cached_outline["entries"] = persisted_entries
+                if parsed_ordering is not None or "ordering" in cached_outline or effective_ordering != "physical_page":
+                    cached_outline["ordering"] = effective_ordering
                 sess_dir = get_session_temp_dir(src_sha)
-                write_json_utf8(sess_dir / "outline.json", outline_doc)
+                write_json_utf8(sess_dir / "outline.json", cached_outline)
             except OSError:
                 pass
         # Post-PASS cleanup of rendered PNGs and temporary job files under %TEMP%\v-pdf-bookmark\
@@ -982,6 +1080,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_stitch.add_argument("--legal-budget", type=int, default=250, help="Ngân sách nút văn bản pháp luật")
     p_stitch.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
 
+    # 2.4b sort-outline
+    p_sort = sub.add_parser(
+        "sort-outline",
+        help="Sắp xếp cây mục lục theo chuẩn từ điển tiếng Việt A–Z xác định (tùy chọn gom nhóm Vần A–Y)",
+    )
+    p_sort.add_argument("--in", dest="in_file", required=True, help="Đường dẫn tệp outline.json đầu vào")
+    p_sort.add_argument("--out", required=True, help="Đường dẫn tệp outline.json đã sắp xếp đầu ra")
+    p_sort.add_argument(
+        "--group-by-letter",
+        action="store_true",
+        help="Gom nhóm theo chữ cái đầu tiếng Việt dưới mục cha '<letter-prefix><BUCKET>' trỏ đúng trang mục con đầu tiên",
+    )
+    p_sort.add_argument(
+        "--target-level",
+        default=None,
+        help="Giới hạn sắp xếp các nhóm anh em ở đúng cấp 1..10",
+    )
+    p_sort.add_argument(
+        "--parent-title",
+        default=None,
+        help="Chỉ sắp xếp tập con trực tiếp bên dưới các nút cha có tiêu đề chứa chuỗi con này",
+    )
+    p_sort.add_argument(
+        "--letter-prefix",
+        default="Vần ",
+        help="Tiền tố tiêu đề mục cha nhóm chữ cái khi bật --group-by-letter (mặc định 'Vần ')",
+    )
+
     # 2.5 apply
     p_apply = sub.add_parser("apply", help="Chuẩn hóa cây, ghi nguyên tử & tự kiểm chứng đọc lại")
     p_apply.add_argument("--pdf", required=True, help="Đường dẫn tệp PDF nguồn")
@@ -1009,6 +1135,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Dịch lại độ lệch trang theo phân đoạn trong 1 lượt từ printed_page (vd: '+2', 'arabic:+2,roman:-1', 'roman=@0,arabic=@4')",
     )
     p_apply.add_argument(
+        "--ordering",
+        default=None,
+        help="Chế độ thứ tự cây: physical_page (mặc định), alphabetical, hoặc custom (tắt cảnh báo lùi trang giả)",
+    )
+    p_apply.add_argument(
         "--job-dir",
         default=None,
         help="Thư mục tạm bổ sung dưới %%TEMP%%\\v-pdf-bookmark\\ của phiên hiện tại cần dọn sau PASS",
@@ -1033,6 +1164,8 @@ _VALUE_OPTS_ALLOWING_LEADING_DASH = frozenset(
         "--dpi",
         "--local-window",
         "--window",
+        "--target-level",
+        "--ordering",
     }
 )
 _KNOWN_CLI_FLAGS = frozenset(
@@ -1040,6 +1173,7 @@ _KNOWN_CLI_FLAGS = frozenset(
         "-h",
         "--help",
         "--pdf",
+        "--in",
         "--out",
         "--pages",
         "--chunk-size",
@@ -1071,6 +1205,11 @@ _KNOWN_CLI_FLAGS = frozenset(
         "--allow-unlock-copy",
         "--collapse-level",
         "--recalibrate-offset",
+        "--ordering",
+        "--group-by-letter",
+        "--target-level",
+        "--parent-title",
+        "--letter-prefix",
     }
 )
 
@@ -1114,6 +1253,8 @@ def main(argv: list[str] | None = None) -> int:
         return _handle_verify_anchors(args)
     if args.command == "stitch-chunks":
         return _handle_stitch_chunks(args)
+    if args.command == "sort-outline":
+        return _handle_sort_outline(args)
     if args.command == "apply":
         return _handle_apply(args)
     return _cmd_not_implemented(args.command)

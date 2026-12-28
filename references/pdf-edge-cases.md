@@ -76,6 +76,16 @@ Sổ tay xử lý các tình huống biên khó trong thực tế tài liệu PD
   - Trong PowerShell, mọi lệnh (`Test-Path`, `Copy-Item`, `Get-ChildItem`, `Set-Location`, `Remove-Item`) **BẮT BUỘC dùng `-LiteralPath`** để tránh diễn giải `[Skill]` thành mẫu wildcard.
   - Trong Python, luôn dùng `pathlib.Path` và ép UTF-8 stdio (`sys.stdout.reconfigure(encoding="utf-8")`), đọc JSON bằng `encoding="utf-8-sig"`, ghi UTF-8 không BOM (`encoding="utf-8"`).
   - Không dùng bí danh `python3` trên Windows (tránh Microsoft Store stub); luôn dùng `python` (hoặc `uv run`).
-- **Cách ly tệp tạm & Phục hồi `WinError 32`**:
+- **Cách ly tệp tạm, Chịu khóa thoáng qua Windows (OneDrive / Google DriveFS / Defender) & Phục hồi `WinError 32`**:
   - Mọi tệp trung gian (`probe.json`, `calibration.json`, `outline.json`, `renders/*.png`, `chunks/*.json`) nằm hoàn toàn trong `%TEMP%\v-pdf-bookmark\<sha256_8>\`; 0 tệp tạm trong thư mục chứa PDF người dùng.
-  - Ghi đầu ra nguyên tử: lưu sang `<out>.tmp.<pid>` rồi gọi `os.replace(tmp, out)`. Nếu người dùng đang mở `<stem>_bookmarked.pdf` trên Foxit/Acrobat/Edge dẫn đến `PermissionError` (`WinError 32`), script dọn sạch tệp `.tmp.<pid>` và trả **Exit Code `5`** (`FILE_LOCKED`) để Agent hướng dẫn người dùng đóng trình đọc hoặc lưu tên mới.
+  - Ghi đầu ra nguyên tử: lưu sang `<out>.tmp.<pid>` rồi gọi `atomic_replace_with_retry(tmp, out)` (tự động thử lại có giới hạn tổng ~`3,5` giây theo lịch `(0.15, 0.30, 0.60, 1.00, 1.50)` giây chỉ cho khóa đọc/quét thoáng qua `PermissionError` / `WinError 5` / `WinError 32` / `EACCES` / `EBUSY` của OneDrive, Google DriveFS và Windows Defender — `0 ms` độ trễ thêm khi không khóa, dừng ngay không thử lại với lỗi phi-khóa như `ENOSPC`). Nếu tệp đích thực sự đang bị khóa cứng trên trình đọc PDF (Foxit/Acrobat/Edge) sau hết cửa sổ thử lại, script dọn tệp `.tmp.<pid>` qua `unlink_with_retry` (tránh bỏ sót tệp tạm hàng trăm MB) và trả **Exit Code `5`** (`FILE_LOCKED`) để Agent hướng dẫn người dùng đóng trình đọc hoặc lưu tên mới.
+
+---
+
+## 6. Tinh chỉnh Kiểm toán Khoa học / Dược điển (Danh pháp IUPAC & Khoảng trống Hệ thống vs Cục bộ)
+
+- **Miễn trừ tiền tố danh pháp hóa học / khoa học viết thường (IUPAC)**:
+  - Bộ kiểm toán tiêu đề (`scripts/_pdf_probe.py`) miễn trừ các tiền tố danh pháp viết thường hợp lệ (`all-rac-`, `rac-`, `dl-`, `meso-`, `endo-`, `exo-`, `syn-`, `anti-`, `ortho-`, `meta-`, `para-`, `alpha-`, `beta-`, `gamma-`, `delta-`, `omega-`, `cyclo-`, `poly-`, `mono-`, `di-`, `tri-`, `tetra-`, `penta-`, `sn-`, `e.g.`, `i.e.`) và mẫu tiền tố kỹ thuật chữ thường nối gạch ngang với phần gốc viết hoa (`all-rac-Alpha Tocopherol`, `sn-Glycerol`) khỏi cờ `orphan_fragment`, trong khi vẫn bắt chính xác `100%` các mảnh vỡ dòng gãy chữ thường thực sự (`vỏ cành)`, `tinh dầu`, `của các dẫn chất tinh khiết`).
+- **Phân biệt Khoảng trống Hệ thống (`large_uncovered_gap`) với Vùng Phổ/Bảng Tra cứu Cục bộ (`localized_large_gap`)**:
+  - Chỉ đưa `"large_uncovered_gap"` vào `quality_flags` (hạ cấp `status` xuống `"degraded"`) khi thiếu hụt mang tính hệ thống: tổng số trang thuộc các khoảng trống lớn `large_gap_span_total / page_count >= 25%`, HOẶC có `>= 3` khoảng trống lớn (`large_gap_count >= 3`), HOẶC khoảng trống đơn lẻ lớn nhất `>= max(120, int(page_count * 0.35))`.
+  - Khi chỉ tồn tại `1–2` vùng bản in gốc đặc thù không chia tiểu mục (như tập ảnh phổ hồng ngoại 73 trang hoặc bảng thuốc thử 58 trang chiếm `< 25%` tài liệu tra cứu 816 trang), hệ thống giữ nguyên trạng thái `"healthy"`, ghi nhận cờ gợi ý hiển thị `"localized_large_gap"` trong `ux_flags`, và vẫn xuất đầy đủ danh sách `uncovered_gaps` trong `inspect-toc` để người dùng tra cứu khi cần.

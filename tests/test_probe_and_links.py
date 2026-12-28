@@ -1884,4 +1884,437 @@ class TestV120FullVisualSweepFlagOver300Pages:
         assert json.loads(p_dig.stdout)["full_visual_sweep_required"] is False
 
 
+class TestV130InspectTocStyleCountsAndCompactExport:
+    """T006 (US1 / FR-004, SC-001)."""
+
+    def test_probe_and_inspect_toc_count_and_export_styles_compactly(self, tmp_path: Path) -> None:
+        from _toc_sanitizer import validate_outline_document
+
+        styled_pdf = tmp_path / "styled_inspect_toc.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 11):
+            doc.new_page(width=595, height=842)
+        doc.set_toc(
+            [
+                [1, "Mục thường", 1],
+                [1, "Mục in nghiêng", 2, {"kind": pymupdf.LINK_GOTO, "page": 1, "zoom": 0.0, "italic": True}],
+                [2, "Mục in đậm", 3, {"kind": pymupdf.LINK_GOTO, "page": 2, "zoom": 0.0, "bold": True}],
+                [
+                    2,
+                    "Mục đậm nghiêng tô màu",
+                    4,
+                    {
+                        "kind": pymupdf.LINK_GOTO,
+                        "page": 3,
+                        "zoom": 0.0,
+                        "italic": True,
+                        "bold": True,
+                        "color": (0.75, 0.25, 0.125),
+                    },
+                ],
+                [
+                    1,
+                    "Mục đen mặc định Foxit",
+                    6,
+                    {
+                        "kind": pymupdf.LINK_GOTO,
+                        "page": 5,
+                        "zoom": 0.0,
+                        "color": (0.0, 0.0, 0.0),
+                    },
+                ],
+            ],
+            collapse=0,
+        )
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(styled_pdf))
+        doc.close()
+
+        # 1. probe reports style counts without degrading status or polluting quality_flags
+        probe_out = tmp_path / "probe_styled.json"
+        p_pr = _run_cli("probe", "--pdf", str(styled_pdf), "--out", str(probe_out))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        pr_stdout = json.loads(p_pr.stdout)
+        manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+        assert manifest["existing_toc"]["status"] == "healthy"
+        assert manifest["existing_toc"]["quality_flags"] == []
+        counts = manifest["existing_toc"]["audit_counts"]
+        assert counts["italic_count"] == 2
+        assert counts["bold_count"] == 2
+        assert counts["colored_count"] == 1  # Default black /C [0 0 0] MUST be ignored!
+        assert pr_stdout["existing_toc"]["audit_counts"]["italic_count"] == 2
+        assert pr_stdout["existing_toc"]["audit_counts"]["bold_count"] == 2
+        assert pr_stdout["existing_toc"]["audit_counts"]["colored_count"] == 1
+
+        # 2. inspect-toc exports compact non-default styles rounded to 4 decimals
+        rep_file = tmp_path / "inspect_styled.json"
+        exp_file = tmp_path / "export_styled.json"
+        p_ins = _run_cli(
+            "inspect-toc",
+            "--pdf",
+            str(styled_pdf),
+            "--out",
+            str(rep_file),
+            "--export-outline",
+            str(exp_file),
+        )
+        assert p_ins.returncode == 0, p_ins.stderr + p_ins.stdout
+        ins_stdout = json.loads(p_ins.stdout)
+        assert ins_stdout["audit_counts"]["italic_count"] == 2
+        assert ins_stdout["audit_counts"]["bold_count"] == 2
+        assert ins_stdout["audit_counts"]["colored_count"] == 1
+
+        exported = json.loads(exp_file.read_text(encoding="utf-8"))
+        assert validate_outline_document(exported, page_count=10) == []
+        e0, e1, e2, e3, e4 = exported["entries"]
+
+        assert "italic" not in e0 and "bold" not in e0 and "color" not in e0
+        assert e1.get("italic") is True and "bold" not in e1 and "color" not in e1
+        assert e2.get("bold") is True and "italic" not in e2 and "color" not in e2
+        assert e3.get("italic") is True and e3.get("bold") is True
+        assert e3["color"] == [0.75, 0.25, 0.125]
+        # Default black /C [0 0 0] omitted from compact export!
+        assert "italic" not in e4 and "bold" not in e4 and "color" not in e4
+
+        # 3. Round-trip apply on exported outline preserves 100% of styles
+        rt_pdf = tmp_path / "styled_roundtrip.pdf"
+        p_rt = _run_cli("apply", "--pdf", str(styled_pdf), "--outline", str(exp_file), "--out", str(rt_pdf))
+        assert p_rt.returncode == 0, p_rt.stderr + p_rt.stdout
+        rcpt = json.loads(p_rt.stdout)
+        assert rcpt["status"] == "PASS"
+        assert rcpt["styles_preserved"] is True
+        assert rcpt["styled_bookmark_count"] == 3
+
+
+class TestV130AlphabeticalOrderingAuditRecognition:
+    """T014 (US2 / FR-008, SC-003)."""
+
+    def test_letter_grouped_az_index_with_synonym_jumps_classifies_healthy(self, tmp_path: Path) -> None:
+        az_pdf = tmp_path / "az_letter_grouped_index.pdf"
+        doc = pymupdf.open()
+        for _ in range(80):
+            doc.new_page(width=595, height=842)
+        # Intentional Vần A..Đ index with cross-ref synonyms causing child_before_parent & sibling backward jumps
+        doc.set_toc(
+            [
+                [1, "Vần A", 10],
+                [2, "Acid ascorbic", 10],
+                [2, "Atropin sulfat", 35],
+                [1, "Vần B", 20],
+                [2, "Ba kích (rễ)", 20],
+                [2, "Bạch chỉ", 15],
+                [1, "Vần C", 30],
+                [2, "Cam thảo (rễ và thân rễ)", 30],
+                [2, "Cam thảo nam", 12],
+                [1, "Vần D", 40],
+                [2, "Dạ cẩm", 40],
+                [2, "Dây ruột gà", 20, {"kind": pymupdf.LINK_GOTO, "page": 19, "zoom": 0.0, "italic": True}],
+                [1, "Vần Đ", 50],
+                [2, "Đan sâm", 50],
+            ],
+            collapse=1,
+        )
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(az_pdf))
+        doc.close()
+
+        probe_out = tmp_path / "probe_az_grouped.json"
+        p_pr = _run_cli("probe", "--pdf", str(az_pdf), "--out", str(probe_out))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        pr_stdout = json.loads(p_pr.stdout)
+        manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+
+        assert manifest["existing_toc"]["detected_ordering"] == "alphabetical"
+        assert pr_stdout["existing_toc"]["detected_ordering"] == "alphabetical"
+        assert manifest["existing_toc"]["status"] == "healthy"
+        assert "non_monotonic_outline" not in manifest["existing_toc"]["quality_flags"]
+        assert manifest["existing_toc"]["quality_flags"] == []
+        # Raw jump counts still reported for audit transparency!
+        assert manifest["existing_toc"]["audit_counts"]["backward_jump_count"] >= 3
+        assert manifest["existing_toc"]["audit_counts"]["child_before_parent_count"] >= 2
+
+        # inspect-toc stamps ordering == "alphabetical" and suppresses non-monotonic node warnings
+        rep_out = tmp_path / "inspect_az.json"
+        exp_out = tmp_path / "export_az.json"
+        p_ins = _run_cli("inspect-toc", "--pdf", str(az_pdf), "--out", str(rep_out), "--export-outline", str(exp_out))
+        assert p_ins.returncode == 0, p_ins.stderr + p_ins.stdout
+        ins_stdout = json.loads(p_ins.stdout)
+        assert ins_stdout["detected_ordering"] == "alphabetical"
+        exported = json.loads(exp_out.read_text(encoding="utf-8"))
+        assert exported["ordering"] == "alphabetical"
+        assert all(not (e.get("warning") and "không đơn điệu" in e["warning"]) for e in exported["entries"])
+
+    def test_direct_az_sibling_group_without_letter_headers_classifies_healthy(self, tmp_path: Path) -> None:
+        vac_pdf = tmp_path / "az_direct_sibling_group.pdf"
+        doc = pymupdf.open()
+        for _ in range(100):
+            doc.new_page(width=595, height=842)
+        # Tap 4 style: direct A-Z sibling group under "Vắc xin" (no Vần A..Z headers)
+        doc.set_toc(
+            [
+                [1, "Chuyên luận chung", 1],
+                [1, "Vắc xin", 10],
+                [2, "Vắc xin bại liệt", 45],
+                [2, "Vắc xin bạch hầu", 12],
+                [2, "Vắc xin cúm", 60],
+                [2, "Vắc xin dại", 22],
+                [2, "Vắc xin ho gà", 55],
+                [2, "Vắc xin sởi", 18],
+                [2, "Vắc xin thương hàn", 70],
+                [2, "Vắc xin uốn ván", 30],
+                [1, "Phụ lục", 85],
+            ],
+            collapse=1,
+        )
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(vac_pdf))
+        doc.close()
+
+        probe_out = tmp_path / "probe_vac.json"
+        p_pr = _run_cli("probe", "--pdf", str(vac_pdf), "--out", str(probe_out))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+        assert manifest["existing_toc"]["detected_ordering"] == "alphabetical"
+        assert manifest["existing_toc"]["status"] == "healthy"
+        assert manifest["existing_toc"]["quality_flags"] == []
+
+    def test_page_ordered_outline_with_random_backward_jumps_stays_degraded(self, tmp_path: Path) -> None:
+        broken_pdf = tmp_path / "page_ordered_4_random_jumps.pdf"
+        doc = pymupdf.open()
+        for _ in range(120):
+            doc.new_page(width=595, height=842)
+
+        # 60 non-alphabetical monographs in page order with 4 random backward jumps
+        titles = [
+            "Nhân sâm", "Táo nhân", "Cam thảo", "Bạch chỉ", "Hương phụ", "Đương quy",
+            "Mạch môn", "Liên kiều", "Kim ngân hoa", "Sinh địa", "Hoài sơn", "Phục linh",
+            "Trạch tả", "Mẫu đơn bì", "Sơn thù du", "Kỷ tử", "Hoàng kỳ", "Phòng phong",
+            "Bạch truật", "Trần bì", "Bán hạ", "Cát cánh", "Chỉ thực", "Hậu phác",
+            "Mộc hương", "Sa nhân", "Đậu khấu", "Thảo quả", "Quế chi", "Ma hoàng",
+            "Tế tân", "Cảo bản", "Khương hoạt", "Độc hoạt", "Tần giao", "Uy linh tiên",
+            "Ngưu tất", "Đỗ trọng", "Tục đoạn", "Cẩu tích", "Ba kích", "Nhục thung dung",
+            "Dâm dương hoắc", "Ích trí nhân", "Bổ cốt chỉ", "Thỏ ty tử", "Sa uyển tử", "Khiếm thực",
+            "Liên nhục", "Sơn dược", "Ý dĩ", "Biển đậu", "Đại táo", "Mật ong",
+            "Đảng sâm", "Thái tử sâm", "Tây dương sâm", "Hoàng tinh", "Ngọc trúc", "Sa sâm",
+        ]
+        toc = []
+        for idx, t in enumerate(titles):
+            pg = (idx * 2) + 1
+            # Inject 4 random backward page jumps (Tap 1/2 style defects)
+            if idx in (10, 25, 40, 52):
+                pg = max(1, pg - 7)
+            toc.append([1, t, min(120, pg)])
+        doc.set_toc(toc, collapse=0)
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(broken_pdf))
+        doc.close()
+
+        probe_out = tmp_path / "probe_random_jumps.json"
+        p_pr = _run_cli("probe", "--pdf", str(broken_pdf), "--out", str(probe_out))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+        assert manifest["existing_toc"]["detected_ordering"] == "physical_page"
+        assert "non_monotonic_outline" in manifest["existing_toc"]["quality_flags"]
+        assert manifest["existing_toc"]["status"] == "degraded"
+
+        # Also guard against sequentially numbered chapters ("Chương 1..8") with 2 backward bugs
+        ch_pdf = tmp_path / "numbered_chapters_with_jumps.pdf"
+        cdoc = pymupdf.open()
+        for _ in range(50):
+            cdoc.new_page(width=595, height=842)
+        cdoc.set_toc(
+            [
+                [1, "Chương 1: Mở đầu", 1],
+                [1, "Chương 2: Cơ sở lý thuyết", 10],
+                [1, "Chương 3: Phương pháp lỗi lùi", 7],
+                [1, "Chương 4: Thực nghiệm", 20],
+                [1, "Chương 5: Thảo luận lỗi lùi", 15],
+                [1, "Chương 6: Kết luận", 35],
+            ],
+            collapse=0,
+        )
+        cdoc.set_pagemode("UseOutlines")
+        cdoc.save(str(ch_pdf))
+        cdoc.close()
+
+        p_ch = _run_cli("probe", "--pdf", str(ch_pdf), "--out", str(tmp_path / "probe_ch_jumps.json"))
+        assert p_ch.returncode == 0
+        m_ch = json.loads((tmp_path / "probe_ch_jumps.json").read_text(encoding="utf-8"))
+        assert m_ch["existing_toc"]["detected_ordering"] == "physical_page"
+        assert "non_monotonic_outline" in m_ch["existing_toc"]["quality_flags"]
+        assert m_ch["existing_toc"]["status"] == "degraded"
+
+
+class TestV130ScientificIupacPrefixesAndSystemicGapGating:
+    """T027 (US4 / FR-011, FR-012, SC-005)."""
+
+    def test_iupac_scientific_lowercase_prefixes_zero_fp_vs_real_orphan_fragments(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Clean scientific/pharmacopoeia PDF with IUPAC lowercase prefixes -> 0 malformed, healthy!
+        iupac_pdf = tmp_path / "iupac_scientific_clean.pdf"
+        doc = pymupdf.open()
+        for _ in range(30):
+            doc.new_page(width=595, height=842)
+        doc.set_toc(
+            [
+                [1, "Chuyên luận Hóa dược", 1],
+                [2, "all-rac-Alpha Tocopherol", 1],
+                [2, "all-rac-Alpha Tocopheryl acetat", 3],
+                [2, "rac-Menthol", 5],
+                [2, "dl-Camphor", 7],
+                [2, "meso-Tartaric acid", 9],
+                [2, "endo-Borneol", 11],
+                [2, "exo-Norbornane", 12],
+                [2, "syn-Oxime derivative", 13],
+                [2, "anti-Isomer", 14],
+                [2, "ortho-Chlorophenol", 15],
+                [2, "meta-Cresol", 16],
+                [2, "para-Aminobenzoic acid", 17],
+                [2, "alpha-Tocopherol", 18],
+                [2, "beta-Carotene", 19],
+                [2, "gamma-Oryzanol", 20],
+                [2, "delta-Lactone", 21],
+                [2, "omega-3 Acid ethyl esters", 22],
+                [2, "cyclo-Hexane", 23],
+                [2, "poly-Ethylene glycol", 24],
+                [2, "sn-Glycerol 3-phosphate", 25],
+                [2, "erythro-Mefloquine", 26],
+                [2, "e.g. Reference Standard", 27],
+                [2, "i.e. Pharmacopoeia Grade", 28],
+            ],
+            collapse=1,
+        )
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(iupac_pdf))
+        doc.close()
+
+        p_iupac = _run_cli("probe", "--pdf", str(iupac_pdf), "--out", str(tmp_path / "probe_iupac.json"))
+        assert p_iupac.returncode == 0, p_iupac.stderr + p_iupac.stdout
+        m_iupac = json.loads((tmp_path / "probe_iupac.json").read_text(encoding="utf-8"))
+        assert m_iupac["existing_toc"]["status"] == "healthy"
+        assert m_iupac["existing_toc"]["quality_flags"] == []
+        assert m_iupac["existing_toc"]["audit_counts"]["malformed_title_count"] == 0
+
+        # 2. Real broken lowercase fragments MUST still be flagged 100% as orphan_fragment -> degraded!
+        orphan_pdf = tmp_path / "real_orphan_fragments.pdf"
+        odoc = pymupdf.open()
+        for _ in range(15):
+            odoc.new_page(width=595, height=842)
+        odoc.set_toc(
+            [
+                [1, "Chương 1: Tổng quan", 1],
+                [2, "vỏ cành)", 3],
+                [2, "tinh dầu", 6],
+                [2, "của các dẫn chất tinh khiết", 9],
+                [1, "Chương 2: Kết luận", 12],
+            ],
+            collapse=0,
+        )
+        odoc.set_pagemode("UseOutlines")
+        odoc.save(str(orphan_pdf))
+        odoc.close()
+
+        rep_orph = tmp_path / "inspect_orphan.json"
+        p_orph = _run_cli("inspect-toc", "--pdf", str(orphan_pdf), "--out", str(rep_orph))
+        assert p_orph.returncode == 0, p_orph.stderr + p_orph.stdout
+        env_orph = json.loads(rep_orph.read_text(encoding="utf-8"))
+        ar = env_orph["audit_report"]
+        assert ar["status"] == "degraded"
+        assert "malformed_or_fragment_title" in ar["quality_flags"]
+        assert ar["audit_counts"]["malformed_title_count"] == 3
+        flagged_titles = {e["raw_title"]: e["reasons"] for e in ar["malformed_entries"]}
+        assert "orphan_fragment" in flagged_titles["vỏ cành)"]
+        assert "orphan_fragment" in flagged_titles["tinh dầu"]
+        assert "orphan_fragment" in flagged_titles["của các dẫn chất tinh khiết"]
+
+    def test_systemic_vs_localized_large_uncovered_gap_gating(self, tmp_path: Path) -> None:
+        # 1. Tap 4 complete pattern: 816p dense reference book with 2 localized gaps (73p + 58p = 131p = 16.05% < 25%)
+        #    -> status == "healthy", quality_flags == [], "localized_large_gap" in ux_flags, uncovered_gaps preserved!
+        loc_pdf = tmp_path / "dense_816p_2_localized_gaps.pdf"
+        doc = pymupdf.open()
+        for _ in range(816):
+            doc.new_page(width=595, height=842)
+
+        toc_loc: list[list] = []
+        # Dense monographs every 2 pages from 1..399 (200 entries), then 73p IR spectra gap (399..472),
+        # then dense entries 472..698 (114 entries), then 58p reagent table gap (698..756), then 756..816 (31 entries)
+        idx_num = 1
+        for pg in range(1, 400, 2):
+            toc_loc.append([1, f"Chuyên luận {idx_num}", pg])
+            idx_num += 1
+        for pg in range(472, 699, 2):
+            toc_loc.append([1, f"Phụ lục {idx_num}", pg])
+            idx_num += 1
+        for pg in range(756, 817, 2):
+            toc_loc.append([1, f"Bảng tra cứu {idx_num}", pg])
+            idx_num += 1
+        # Add 1 child to keep depth >= 2 and collapse=1 so other ux_flags don't interfere
+        toc_loc.insert(1, [2, "Tiểu mục 1.1", 1])
+
+        doc.set_toc(toc_loc, collapse=1)
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(loc_pdf))
+        doc.close()
+
+        rep_loc = tmp_path / "inspect_localized_816p.json"
+        p_loc = _run_cli("inspect-toc", "--pdf", str(loc_pdf), "--out", str(rep_loc))
+        assert p_loc.returncode == 0, p_loc.stderr + p_loc.stdout
+        ar_loc = json.loads(rep_loc.read_text(encoding="utf-8"))["audit_report"]
+        assert ar_loc["status"] == "healthy"
+        assert ar_loc["quality_flags"] == []
+        assert "localized_large_gap" in ar_loc["ux_flags"]
+        assert ar_loc["audit_counts"]["large_gap_count"] == 2
+        assert ar_loc["audit_counts"]["large_gap_span_total"] == 131
+        assert [g["span"] for g in ar_loc["uncovered_gaps"]] == [73, 58]
+
+        # 2. Tap 4 original pattern: 816p with 7 large gaps (~74%) -> systemic degraded!
+        sys7_pdf = tmp_path / "systemic_816p_7_gaps.pdf"
+        d7 = pymupdf.open()
+        for _ in range(816):
+            d7.new_page(width=595, height=842)
+        toc_7: list[list] = [[1, f"Mục đầu {i}", i] for i in range(1, 31)]
+        # 7 gaps of 85p each across pages 30..750
+        p_cursor = 30
+        for g_i in range(7):
+            p_cursor += 85
+            toc_7.append([1, f"Phụ lục thưa {g_i + 1}", p_cursor])
+        toc_7.append([1, "Kết thúc", 815])
+        d7.set_toc(toc_7, collapse=1)
+        d7.set_pagemode("UseOutlines")
+        d7.save(str(sys7_pdf))
+        d7.close()
+
+        p_s7 = _run_cli("probe", "--pdf", str(sys7_pdf), "--out", str(tmp_path / "probe_sys7.json"))
+        assert p_s7.returncode == 0
+        m_s7 = json.loads((tmp_path / "probe_sys7.json").read_text(encoding="utf-8"))
+        assert m_s7["existing_toc"]["status"] == "degraded"
+        assert "large_uncovered_gap" in m_s7["existing_toc"]["quality_flags"]
+        assert "localized_large_gap" not in m_s7["existing_toc"]["ux_flags"]
+        assert m_s7["existing_toc"]["audit_counts"]["large_gap_count"] >= 7
+
+        # 3. Single huge gap >= max(120, int(page_count * 0.35)) on 300p book (1 gap of 125p -> 125 >= 120) -> degraded!
+        single_big_pdf = tmp_path / "single_huge_gap_300p.pdf"
+        ds = pymupdf.open()
+        for _ in range(300):
+            ds.new_page(width=595, height=842)
+        toc_sb = [[1, f"Chương {i}", i * 2] for i in range(1, 60)]  # pages 2..118
+        toc_sb.extend([[1, f"Phần cuối {i}", 243 + i * 2] for i in range(25)])  # gap 118..243 = 125p!
+        ds.set_toc(toc_sb, collapse=1)
+        ds.set_pagemode("UseOutlines")
+        ds.save(str(single_big_pdf))
+        ds.close()
+
+        p_sb = _run_cli("probe", "--pdf", str(single_big_pdf), "--out", str(tmp_path / "probe_sb.json"))
+        assert p_sb.returncode == 0
+        m_sb = json.loads((tmp_path / "probe_sb.json").read_text(encoding="utf-8"))
+        assert m_sb["existing_toc"]["status"] == "degraded"
+        assert "large_uncovered_gap" in m_sb["existing_toc"]["quality_flags"]
+        assert m_sb["existing_toc"]["audit_counts"]["max_uncovered_gap"] == 125
+        assert m_sb["existing_toc"]["audit_counts"]["large_gap_span_total"] == 125
+
+
+
+
+
 

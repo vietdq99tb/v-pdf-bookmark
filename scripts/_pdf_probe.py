@@ -17,7 +17,7 @@ from typing import Any
 
 import pymupdf
 
-from _toc_sanitizer import normalize_levels_stack
+from _toc_sanitizer import is_non_default_bookmark_color, normalize_levels_stack
 from _vn_encoding import (
     assess_text_layer_health,
     clean_title,
@@ -25,6 +25,7 @@ from _vn_encoding import (
     extract_page_decoded_text,
     normalize_nfc,
     strip_vietnamese_diacritics,
+    vietnamese_sort_key,
 )
 
 # Headings that identify a genuine Table of Contents page
@@ -371,10 +372,14 @@ _TOC_SPLIT_VN_THUY_RE = re.compile(r"\b(?:thú|thù|thủ|thũ|thụ)\s+y\b", re
 _TOC_ORPHAN_PUNCT_RE = re.compile(r"^\s*[,.;:)\]]|\(\s*$")
 _TOC_LOWER_LIST_MARKER_RE = re.compile(r"^(?:[a-zđ]|[ivxlcdm]{1,6})\s*[.)]\s+\S")
 _TOC_LOWER_TECH_PREFIX_RE = re.compile(
-    r"^(?:pH|pK[ab]?|mRNA|tRNA|rRNA|cDNA|dNTP|miRNA|siRNA|dsDNA|ssDNA|"
-    r"in\s+vitro|in\s+vivo|cis-|trans-|tert-|sec-|iso-|neo-|"
-    r"[nompdl]-|[αβγδ]-)\b"
+    r"^(?:(?:pH|pK[ab]?|mRNA|tRNA|rRNA|cDNA|dNTP|miRNA|siRNA|dsDNA|ssDNA|"
+    r"in\s+vitro|in\s+vivo)\b|"
+    r"cis-|trans-|tert-|sec-|iso-|neo-|"
+    r"all-rac-|rac-|dl-|meso-|endo-|exo-|syn-|anti-|ortho-|meta-|para-|"
+    r"alpha-|beta-|gamma-|delta-|omega-|cyclo-|poly-|mono-|di-|tri-|tetra-|penta-|sn-|"
+    r"e\.g\.|i\.e\.|[nompdl]-|[αβγδ]-)"
 )
+_TOC_HYPHENATED_TECH_STEM_RE = re.compile(r"^[a-z0-9,]+(?:-[a-z0-9,]+)*-[A-ZĐ]")
 _TOC_MALFORMED_CORE_REASONS = frozenset(
     {
         "unbalanced_parens",
@@ -384,6 +389,62 @@ _TOC_MALFORMED_CORE_REASONS = frozenset(
         "orphan_fragment",
     }
 )
+_TOC_LETTER_GROUP_HEADING_RE = re.compile(
+    r"^\s*(?:vần\s+[a-zA-ZăĂâÂđĐêÊôÔơƠưƯ#]|[a-zA-ZăĂâÂđĐêÊôÔơƠưƯ])\s*$",
+    re.IGNORECASE,
+)
+_TOC_NUMBERED_STRUCTURAL_RE = re.compile(
+    r"^\s*(?:(?:chương|chapter|phần|part|mục|tiểu\s+mục|section|subsection|điều|article|bài|phụ\s+lục|appendix)\s+(?:[ivxlcdm]+|\d+)|\d+(?:\.\d+)*[\s.):\-])",
+    re.IGNORECASE,
+)
+
+
+def _detect_outline_ordering(
+    sibling_groups: dict[tuple[int, int], list[tuple[str, int, bool]]],
+    sibling_backward_count: int,
+) -> str:
+    """Detect intentional Vietnamese A-Z index outlines via Signal 1 (letter-group headers)
+    or Signal 2 (multi-entry non-numbered sibling groups >= 5 with >= 2 backward jumps
+    covering >= 50% of sibling_backward_count and >= 80% ascending Vietnamese sort order).
+    """
+    # Signal 1: explicit letter-group heading sequence (e.g., 'Vần A..Y' or 'A..Z')
+    for grp in sibling_groups.values():
+        letter_titles = [t for (t, _pg, _ok) in grp if _TOC_LETTER_GROUP_HEADING_RE.match(t)]
+        if len(letter_titles) >= 3:
+            keys = [vietnamese_sort_key(t) for t in letter_titles]
+            asc_pairs = sum(1 for a, b in zip(keys, keys[1:]) if a <= b)
+            if (asc_pairs / (len(keys) - 1)) >= 0.80:
+                return "alphabetical"
+
+    # Signal 2: direct A-Z sibling groups (>= 5 valid entries, >= 2 backward jumps, not numbered structural headings)
+    if sibling_backward_count >= 2:
+        qualifying_back_jumps = 0
+        qualifying_pairs = 0
+        qualifying_az_ok = 0
+        for grp in sibling_groups.values():
+            valid_nodes = [(t, pg) for (t, pg, ok) in grp if ok]
+            if len(valid_nodes) < 5:
+                continue
+            numbered_count = sum(1 for (t, _pg) in valid_nodes if _TOC_NUMBERED_STRUCTURAL_RE.match(t))
+            if (numbered_count / len(valid_nodes)) > 0.40:
+                continue
+            grp_back = sum(1 for (_, p1), (_, p2) in zip(valid_nodes, valid_nodes[1:]) if p2 < p1)
+            if grp_back < 2:
+                continue
+            keys = [vietnamese_sort_key(t) for (t, _pg) in valid_nodes]
+            az_ok = sum(1 for a, b in zip(keys, keys[1:]) if a <= b)
+            qualifying_back_jumps += grp_back
+            qualifying_pairs += len(keys) - 1
+            qualifying_az_ok += az_ok
+
+        if (
+            qualifying_pairs > 0
+            and qualifying_back_jumps >= 0.50 * sibling_backward_count
+            and (qualifying_az_ok / qualifying_pairs) >= 0.80
+        ):
+            return "alphabetical"
+
+    return "physical_page"
 
 
 def _has_unbalanced_parens(text: str) -> bool:
@@ -419,7 +480,11 @@ def _classify_malformed_title_reasons(raw_title: str, nfc_title: str) -> list[st
 
     is_orphan = bool(_TOC_ORPHAN_PUNCT_RE.search(nfc_title))
     if not is_orphan and nfc_title and nfc_title[0].islower():
-        if not _TOC_LOWER_LIST_MARKER_RE.match(nfc_title) and not _TOC_LOWER_TECH_PREFIX_RE.match(nfc_title):
+        if (
+            not _TOC_LOWER_LIST_MARKER_RE.match(nfc_title)
+            and not _TOC_LOWER_TECH_PREFIX_RE.match(nfc_title)
+            and not _TOC_HYPHENATED_TECH_STEM_RE.match(nfc_title)
+        ):
             is_orphan = True
     if is_orphan:
         reasons.append("orphan_fragment")
@@ -439,9 +504,13 @@ def _empty_audit_counts() -> dict[str, int]:
         "child_before_parent_count": 0,
         "malformed_title_count": 0,
         "large_gap_count": 0,
+        "large_gap_span_total": 0,
         "max_uncovered_gap": 0,
         "collapsed_parent_count": 0,
         "nonzero_zoom_count": 0,
+        "italic_count": 0,
+        "bold_count": 0,
+        "colored_count": 0,
     }
 
 
@@ -460,6 +529,7 @@ def _analyze_existing_toc(
         audit_counts = _empty_audit_counts()
         summary = {
             "status": "empty",
+            "detected_ordering": "physical_page",
             "quality_flags": [],
             "ux_flags": [],
             "audit_counts": audit_counts,
@@ -470,6 +540,7 @@ def _analyze_existing_toc(
         }
         report = {
             "status": "empty",
+            "detected_ordering": "physical_page",
             "count": 0,
             "max_depth": 0,
             "page_count": page_count,
@@ -509,9 +580,14 @@ def _analyze_existing_toc(
     malformed_title_count = 0
     collapsed_parent_count = 0
     nonzero_zoom_count = 0
+    italic_count = 0
+    bold_count = 0
+    colored_count = 0
 
     active_by_level: dict[int, tuple[int, str, int]] = {}
     prev_valid: tuple[int, int, str, int] | None = None
+    parent_stack: list[tuple[int, int]] = []
+    sibling_groups: dict[tuple[int, int], list[tuple[str, int, bool]]] = {}
 
     for idx, item in enumerate(raw_toc_full):
         lvl = int(item[0])
@@ -523,6 +599,11 @@ def _analyze_existing_toc(
         level_counter[lvl] += 1
 
         is_valid_page = 1 <= pg <= page_count
+        while parent_stack and parent_stack[-1][0] >= lvl:
+            parent_stack.pop()
+        parent_id = parent_stack[-1][1] if parent_stack else -1
+        sibling_groups.setdefault((parent_id, lvl), []).append((nfc_title, pg, is_valid_page))
+        parent_stack.append((lvl, idx))
         if is_valid_page:
             unique_pages.add(pg)
         else:
@@ -672,12 +753,22 @@ def _analyze_existing_toc(
                 except (TypeError, ValueError):
                     pass
 
-        # 8. Collapsed parent count (for uncollapsed_large_outline UX check)
+        # 8. Collapsed parent count (for uncollapsed_large_outline UX check) & style counts (FR-004)
         is_parent = (idx + 1 < count) and (int(raw_toc_full[idx + 1][0]) > lvl)
         if is_parent and dest.get("collapse") is True:
             collapsed_parent_count += 1
+        if dest.get("italic") is True:
+            italic_count += 1
+        if dest.get("bold") is True:
+            bold_count += 1
+        if is_non_default_bookmark_color(dest.get("color")):
+            colored_count += 1
 
-    if backward_jump_count > 0 or sibling_backward_count > 0 or child_before_parent_count > 0:
+    detected_ordering = _detect_outline_ordering(sibling_groups, sibling_backward_count)
+
+    if detected_ordering != "alphabetical" and (
+        backward_jump_count > 0 or sibling_backward_count > 0 or child_before_parent_count > 0
+    ):
         flags_set.add("non_monotonic_outline")
 
     # Gate abnormal_fixed_y strictly on count >= 3, >= 80% identical Y, AND (y < 0.0 or y > 0.40 * page_h)
@@ -713,8 +804,18 @@ def _analyze_existing_toc(
         uncovered_gaps.sort(key=lambda g: (-g["span"], g["start_page"]))
 
     large_gap_count = len(uncovered_gaps)
+    large_gap_span_total = sum(g["span"] for g in uncovered_gaps)
     if large_gap_count > 0:
-        flags_set.add("large_uncovered_gap")
+        single_gap_systemic_threshold = max(120, int(page_count * 0.35))
+        is_systemic_gap = (
+            (page_count > 0 and (large_gap_span_total / page_count) >= 0.25)
+            or large_gap_count >= 3
+            or max_uncovered_gap >= single_gap_systemic_threshold
+        )
+        if is_systemic_gap:
+            flags_set.add("large_uncovered_gap")
+        else:
+            ux_flags_set.add("localized_large_gap")
 
     top_gaps = sorted((g for g in all_gaps if g["span"] > 0), key=lambda g: (-g["span"], g["start_page"]))[:5]
 
@@ -736,9 +837,13 @@ def _analyze_existing_toc(
         "child_before_parent_count": child_before_parent_count,
         "malformed_title_count": malformed_title_count,
         "large_gap_count": large_gap_count,
+        "large_gap_span_total": large_gap_span_total,
         "max_uncovered_gap": max_uncovered_gap,
         "collapsed_parent_count": collapsed_parent_count,
         "nonzero_zoom_count": nonzero_zoom_count,
+        "italic_count": italic_count,
+        "bold_count": bold_count,
+        "colored_count": colored_count,
     }
 
     # Status classification: broken > degraded > flat > healthy
@@ -783,6 +888,7 @@ def _analyze_existing_toc(
 
     summary = {
         "status": status,
+        "detected_ordering": detected_ordering,
         "quality_flags": quality_flags,
         "ux_flags": ux_flags,
         "audit_counts": audit_counts,
@@ -793,6 +899,7 @@ def _analyze_existing_toc(
     }
     report = {
         "status": status,
+        "detected_ordering": detected_ordering,
         "count": count,
         "max_depth": max_depth,
         "page_count": page_count,
@@ -864,21 +971,28 @@ def inspect_existing_toc(
                 node_warns.append("Tiêu đề gốc chưa chuẩn hóa Unicode NFC (đã chuyển sang NFC).")
             if idx in malformed_by_idx:
                 node_warns.append(f"Tiêu đề cần rà soát ({', '.join(malformed_by_idx[idx])}).")
-            if idx in jumps_by_idx:
+            if idx in jumps_by_idx and report.get("detected_ordering") != "alphabetical":
                 node_warns.append(f"Bước nhảy trang không đơn điệu ({', '.join(jumps_by_idx[idx])}).")
             if idx in invalid_by_idx and not any("ngoài biên" in w for w in node_warns):
                 node_warns.append(f"Đích trang gốc không hợp lệ ({raw_pg}).")
 
-            entries.append(
-                {
-                    "level": int(norm_lvl),
-                    "title": cleaned,
-                    "page": int(clamped_pg),
-                    "printed_page": None,
-                    "anchor_verified": None,
-                    "warning": "; ".join(node_warns) if node_warns else None,
-                }
-            )
+            dest = item[3] if len(item) >= 4 and isinstance(item[3], dict) else {}
+            node_obj: dict[str, Any] = {
+                "level": int(norm_lvl),
+                "title": cleaned,
+                "page": int(clamped_pg),
+                "printed_page": None,
+                "anchor_verified": None,
+                "warning": "; ".join(node_warns) if node_warns else None,
+            }
+            if dest.get("italic") is True:
+                node_obj["italic"] = True
+            if dest.get("bold") is True:
+                node_obj["bold"] = True
+            raw_color = dest.get("color")
+            if is_non_default_bookmark_color(raw_color):
+                node_obj["color"] = [round(float(c), 4) for c in raw_color]
+            entries.append(node_obj)
 
         status = report["status"]
         confidence = "high" if status == "healthy" else ("medium" if status in ("degraded", "flat") else "low")
@@ -890,6 +1004,7 @@ def inspect_existing_toc(
             "chunked": False,
             "confidence": confidence,
             "one_shot_eligible": False,
+            "ordering": report.get("detected_ordering", "physical_page"),
             "entries": entries,
         }
 

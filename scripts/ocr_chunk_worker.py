@@ -55,7 +55,12 @@ from _pdf_probe import (
     extract_inline_margin_page_number,
     parse_page_spec,
 )
-from _vn_encoding import clean_title, strip_vietnamese_diacritics
+from _vn_encoding import (
+    atomic_replace_with_retry,
+    clean_title,
+    strip_vietnamese_diacritics,
+    unlink_with_retry,
+)
 
 # Type for pluggable OCR callables:
 # - OcrBandFn (--mode headings): (png_bytes, band_name, page_num) -> [(text, box_h, y0, confidence)]
@@ -105,10 +110,15 @@ def _sha256_file(path: Path) -> str:
 def _write_json_atomic(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        atomic_replace_with_retry(tmp, path)
+    except Exception:
+        if tmp.exists():
+            unlink_with_retry(tmp)
+        raise
 
 
 def _validate_worker_config(ocr_lang: str, max_threads: int, checkpoint_interval: int) -> tuple[str, int, int]:
@@ -505,10 +515,7 @@ def run_ocr_chunk(
 
     _write_json_atomic(cache_file, chunk_payload)
     _write_json_atomic(out_file, chunk_payload)
-    try:
-        partial_file.unlink(missing_ok=True)
-    except OSError:
-        pass
+    unlink_with_retry(partial_file)
     return chunk_payload
 
 
@@ -1021,10 +1028,7 @@ def run_ocr_toc_draft(
 
     _write_json_atomic(cache_file, draft_payload)
     _write_json_atomic(out_file, draft_payload)
-    try:
-        partial_file.unlink(missing_ok=True)
-    except OSError:
-        pass
+    unlink_with_retry(partial_file)
     return draft_payload
 
 

@@ -1617,4 +1617,136 @@ class TestV120FullTreeOutlineVerification:
             assert payload["exit_code"] == 2
 
 
+class TestV130OcrAtomicRetryAndStyledOutlineVerifyCompat:
+    """T024 (US3 & US1/US2 compat / FR-010, FR-014, SC-004)."""
+
+    def test_ocr_chunk_worker_atomic_write_and_partial_unlink_recover_transient_locks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+        import time
+
+        import ocr_chunk_worker
+
+        sleeps: list[float] = []
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+
+        # 1. _write_json_atomic recovers from 2 transient PermissionErrors with 0 stray .tmp.*
+        real_replace = os.replace
+        rep_calls = {"n": 0}
+
+        def _flaky_replace(s, d):
+            rep_calls["n"] += 1
+            if rep_calls["n"] <= 2:
+                raise PermissionError(13, "Transient cloud lock on checkpoint", d)
+            return real_replace(s, d)
+
+        monkeypatch.setattr(os, "replace", _flaky_replace)
+        out_json = tmp_path / "checkpoint_retry.json"
+        ocr_chunk_worker._write_json_atomic(out_json, {"chunk_index": 0, "ok": True})
+        assert rep_calls["n"] == 3
+        assert len(sleeps) == 2
+        assert json.loads(out_json.read_text(encoding="utf-8"))["ok"] is True
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+        # Persistent lock on _write_json_atomic cleans stray .tmp.* before re-raising
+        sleeps.clear()
+        monkeypatch.setattr(os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError(13, "locked", d)))
+        with pytest.raises(PermissionError):
+            ocr_chunk_worker._write_json_atomic(tmp_path / "fail_atomic.json", {"ok": False})
+        assert len(sleeps) == 5
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+        # 2. run_ocr_chunk partial_file cleanup tolerates transient PermissionError on os.unlink
+        monkeypatch.setattr(os, "replace", real_replace)
+        sleeps.clear()
+        real_unlink = os.unlink
+        unlink_calls = {"n": 0}
+
+        def _flaky_unlink(p):
+            if str(p).endswith(".partial.json"):
+                unlink_calls["n"] += 1
+                if unlink_calls["n"] <= 2:
+                    raise PermissionError(13, "Transient AV lock on partial cleanup", p)
+            return real_unlink(p)
+
+        monkeypatch.setattr(os, "unlink", _flaky_unlink)
+
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 112), False)
+        pix.set_rect(pix.irect, (255, 255, 255))
+        white_png = pix.tobytes("png")
+        scan_pdf = tmp_path / "ocr_retry_2p.pdf"
+        doc = pymupdf.open()
+        for _ in range(2):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=white_png, keep_proportion=False)
+        doc.save(str(scan_pdf))
+        doc.close()
+
+        cache_dir = tmp_path / "ocr_retry_cache"
+        chunk_out = tmp_path / "ocr_retry_out.json"
+        res = ocr_chunk_worker.run_ocr_chunk(
+            pdf_path=scan_pdf,
+            pages_spec="1-2",
+            out_path=chunk_out,
+            checkpoint_interval=1,
+            cache_dir=cache_dir,
+            ocr_fn=lambda img, band, p: [("Chương 1: Kiểm thử", 30.0, 50.0, 0.95)] if band == "top" and p == 1 else [],
+        )
+        assert res["start_page"] == 1
+        assert unlink_calls["n"] == 3
+        assert len(sleeps) == 2
+        assert list(cache_dir.glob("*.partial.json")) == []
+
+    def test_verify_outline_entries_compatible_with_styled_and_alphabetical_outlines(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "styled_az_verify_compat.pdf"
+        doc = pymupdf.open()
+        for p, heading in ((1, "Ba kích (rễ)"), (2, "Cam thảo (rễ và thân rễ)"), (3, "Đan sâm")):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 95), heading, fontsize=16, bold=True)
+            _insert_vn_text(pg, (72, 200), f"Nội dung chuyên luận trang {p}.", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        styled_az_outline = tmp_path / "styled_az_outline.json"
+        outline_data = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_path),
+            "extraction_tier": "custom",
+            "chunked": False,
+            "confidence": "high",
+            "ordering": "alphabetical",
+            "entries": [
+                {"level": 1, "title": "Ba kích (rễ)", "page": 1, "bold": True, "color": "#1E64C8"},
+                {"level": 1, "title": "Cam thảo (rễ và thân rễ)", "page": 2, "italic": True},
+                {"level": 1, "title": "Đan sâm", "page": 3, "color": [0.7, 0.2, 0.1]},
+            ],
+        }
+        styled_az_outline.write_text(json.dumps(outline_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        before_bytes = styled_az_outline.read_bytes()
+
+        out_verify = tmp_path / "styled_az_verify_report.json"
+        proc = _run_cli(
+            "verify-anchors",
+            "--pdf",
+            str(pdf_path),
+            "--outline",
+            str(styled_az_outline),
+            "--out",
+            str(out_verify),
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert styled_az_outline.read_bytes() == before_bytes
+        summary = json.loads(proc.stdout)
+        assert summary["status"] == "OK"
+        assert summary["entries_checked"] == 3
+        assert summary["exact_count"] == 3
+        assert summary["verified_rate"] == 1.0
+
+
+
 

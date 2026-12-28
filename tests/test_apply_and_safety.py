@@ -2513,5 +2513,571 @@ class TestV120SameSourceTempCleanupAndLevel4Depth:
         assert rcpt_l3["actual_bookmark_count"] == 4
 
 
+class TestV130BookmarkStylingRoundTripMergeAndCache:
+    """T005 (US1 / FR-001, FR-002, FR-003, FR-005, SC-001)."""
+
+    def test_apply_styled_bookmarks_roundtrip_collapse_zoom_zero_and_invalid_reject(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        from _toc_sanitizer import validate_verification_receipt
+        from vpdf_bookmark import get_temp_root
+
+        src_sha = _sha256(pdf_front_toc_roman)
+        entries = [
+            {"level": 1, "title": "Mục thường không kiểu", "page": 2, "printed_page": "ii"},
+            {"level": 1, "title": "Dây ruột gà (đồng nghĩa)", "page": 5, "printed_page": "1", "italic": True},
+            {"level": 2, "title": "Đề mục chính in đậm", "page": 6, "printed_page": "2", "bold": True},
+            {
+                "level": 2,
+                "title": "Đề mục đậm nghiêng",
+                "page": 7,
+                "printed_page": "3",
+                "italic": True,
+                "bold": True,
+            },
+            {
+                "level": 1,
+                "title": "Nhóm màu RGB",
+                "page": 10,
+                "printed_page": "6",
+                "color": [0.8, 0.1, 0.2],
+            },
+            {
+                "level": 2,
+                "title": "Nhóm màu Hex",
+                "page": 11,
+                "printed_page": "7",
+                "italic": True,
+                "color": "#1E64C8",
+            },
+            {
+                "level": 1,
+                "title": "Màu đen mặc định parity",
+                "page": 15,
+                "printed_page": "11",
+                "color": "#000000",
+            },
+        ]
+        outline_p = tmp_path / "styled_outline.json"
+        outline_p.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "source_sha256": src_sha,
+                    "extraction_tier": "custom",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": entries,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        out_pdf = tmp_path / "styled_out.pdf"
+        p_ok = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_p),
+            "--out",
+            str(out_pdf),
+            "--collapse-level",
+            "1",
+        )
+        assert p_ok.returncode == 0, p_ok.stderr + p_ok.stdout
+        rcpt = json.loads(p_ok.stdout)
+        assert validate_verification_receipt(rcpt) == []
+        assert rcpt["status"] == "PASS"
+        assert rcpt["styles_preserved"] is True
+        assert rcpt["styled_bookmark_count"] == 5  # #000000 excluded from non-default styled count
+        assert rcpt["zoom_inherit_valid"] is True
+        assert rcpt["collapse_level_applied"] == 1
+        assert rcpt["content_integrity_valid"] is True
+
+        # Verify read-back styles, RGB tolerance <= 1e-3, zoom == 0.0, and collapse preserved
+        with pymupdf.open(str(out_pdf)) as od:
+            rb = od.get_toc(simple=False)
+        assert len(rb) == 7
+        assert all(float(item[3].get("zoom", 0.0)) == 0.0 for item in rb)
+        # Level-1 parent with level-2 children must have collapse == True
+        assert rb[1][3].get("collapse") is True
+        assert rb[1][3].get("italic") is True
+        assert bool(rb[1][3].get("bold", False)) is False
+        assert rb[2][3].get("bold") is True
+        assert rb[3][3].get("italic") is True and rb[3][3].get("bold") is True
+        c_rgb = rb[4][3].get("color")
+        assert c_rgb is not None
+        assert all(abs(float(a) - e) <= 1e-3 for a, e in zip(c_rgb, (0.8, 0.1, 0.2)))
+        c_hex = rb[5][3].get("color")
+        assert c_hex is not None and rb[5][3].get("italic") is True
+        assert all(abs(float(a) - e) <= 1e-3 for a, e in zip(c_hex, (0x1E / 255.0, 0x64 / 255.0, 0xC8 / 255.0)))
+
+        # 1-turn session cache MUST persist 100% normalized styles & survive --recalibrate-offset
+        sess_outline = get_temp_root() / src_sha[:8] / "outline.json"
+        assert sess_outline.is_file()
+        cached = json.loads(sess_outline.read_text(encoding="utf-8"))
+        assert cached["entries"][1]["italic"] is True
+        assert cached["entries"][2]["bold"] is True
+        assert cached["entries"][4]["color"] == [0.8, 0.1, 0.2]
+        assert cached["entries"][5]["color"] == [0.1176, 0.3922, 0.7843]
+
+        recal_pdf = tmp_path / "styled_recal.pdf"
+        p_recal = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(sess_outline),
+            "--out",
+            str(recal_pdf),
+            "--recalibrate-offset",
+            "+1",
+            "--if-exists",
+            "overwrite",
+        )
+        assert p_recal.returncode == 0, p_recal.stderr + p_recal.stdout
+        rcpt_r = json.loads(p_recal.stdout)
+        assert rcpt_r["status"] == "PASS"
+        assert rcpt_r["styles_preserved"] is True
+        assert rcpt_r["styled_bookmark_count"] == 5
+        with pymupdf.open(str(recal_pdf)) as od:
+            rb_r = od.get_toc(simple=False)
+        assert rb_r[1][2] == 6 and rb_r[1][3].get("italic") is True
+        assert rb_r[5][2] == 12 and rb_r[5][3].get("italic") is True
+        assert all(abs(float(a) - e) <= 1e-3 for a, e in zip(rb_r[5][3]["color"], (0x1E / 255.0, 0x64 / 255.0, 0xC8 / 255.0)))
+
+        # Invalid style/color inputs MUST reject with Exit 2 before creating output PDF
+        for idx, bad_node in enumerate(
+            [
+                {"level": 1, "title": "Bad Hex", "page": 2, "color": "#XYZ123"},
+                {"level": 1, "title": "Bad Range", "page": 2, "color": [1.5, 0.0, 0.0]},
+                {"level": 1, "title": "Bad Italic", "page": 2, "italic": "yes"},
+            ]
+        ):
+            bad_outline = tmp_path / f"bad_style_{idx}.json"
+            bad_outline.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "source_pdf": str(pdf_front_toc_roman),
+                        "extraction_tier": "custom",
+                        "chunked": False,
+                        "confidence": "high",
+                        "entries": [bad_node],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            bad_out = tmp_path / f"bad_style_out_{idx}.pdf"
+            p_bad = _run_cli("apply", "--pdf", str(pdf_front_toc_roman), "--outline", str(bad_outline), "--out", str(bad_out))
+            assert p_bad.returncode == 2
+            assert json.loads(p_bad.stdout)["error_code"] == "INVALID_INPUT"
+            assert not bad_out.exists()
+
+    def test_tampered_bookmark_style_triggers_fail_exit_6(
+        self, pdf_fullscreen: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from _pdf_writer import apply_outline_to_pdf
+        from _toc_sanitizer import validate_verification_receipt
+
+        orig_replace = os.replace
+
+        def _strip_styles_replace(src, dst):
+            orig_replace(src, dst)
+            # Strip italic/bold/color post-write to simulate style loss
+            d = pymupdf.open(str(dst))
+            plain_toc = [[lvl, title, pg] for lvl, title, pg in d.get_toc(simple=True)]
+            d.set_toc(plain_toc, collapse=0)
+            tmp2 = Path(dst).with_name("tampered_styles.pdf")
+            d.save(str(tmp2), garbage=3, deflate=True)
+            d.close()
+            orig_replace(str(tmp2), str(dst))
+
+        monkeypatch.setattr(os, "replace", _strip_styles_replace)
+        doc = pymupdf.open(str(pdf_fullscreen))
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_fullscreen),
+            "extraction_tier": "custom",
+            "chunked": False,
+            "confidence": "high",
+            "entries": [
+                {"level": 1, "title": "Slide 1 in nghiêng", "page": 1, "italic": True, "color": "#CC3300"},
+                {"level": 1, "title": "Slide 2 in đậm", "page": 2, "bold": True},
+            ],
+        }
+        code, rcpt = apply_outline_to_pdf(
+            doc,
+            source_pdf=pdf_fullscreen,
+            source_sha256_before=_sha256(pdf_fullscreen),
+            outline_doc=outline_doc,
+            encryption_audit={"is_encrypted": False, "needs_pass": False, "authenticated": True, "can_modify": True},
+            out_arg=str(tmp_path / "tampered_style_out.pdf"),
+        )
+        assert code == 6
+        assert rcpt["status"] == "FAIL"
+        assert rcpt["styles_preserved"] is False
+        assert rcpt["styled_bookmark_count"] == 0
+        assert validate_verification_receipt(rcpt) == []
+
+    def test_merge_and_append_preserve_existing_bookmark_styles(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        from vpdf_bookmark import get_temp_root
+
+        # Seed a PDF with pre-existing italic, bold, and colored bookmarks
+        seeded_pdf = tmp_path / "pre_styled.pdf"
+        doc = pymupdf.open(str(pdf_front_toc_roman))
+        doc.set_toc(
+            [
+                [1, "Mục cũ in đậm", 2, {"kind": pymupdf.LINK_GOTO, "page": 1, "zoom": 0.0, "bold": True}],
+                [
+                    1,
+                    "Tên đồng nghĩa cũ",
+                    8,
+                    {
+                        "kind": pymupdf.LINK_GOTO,
+                        "page": 7,
+                        "zoom": 0.0,
+                        "italic": True,
+                        "color": (0.1, 0.5, 0.2),
+                    },
+                ],
+            ],
+            collapse=0,
+        )
+        doc.save(str(seeded_pdf))
+        doc.close()
+
+        new_outline = tmp_path / "new_merge_entry.json"
+        new_outline.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(seeded_pdf),
+                    "extraction_tier": "custom",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [
+                        {"level": 1, "title": "Mục mới tô màu", "page": 5, "color": "#2040A0"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # --mode merge preserves BOTH existing styles and new styles
+        out_merge = tmp_path / "out_merge_styled.pdf"
+        p_m = _run_cli(
+            "apply",
+            "--pdf",
+            str(seeded_pdf),
+            "--outline",
+            str(new_outline),
+            "--out",
+            str(out_merge),
+            "--mode",
+            "merge",
+        )
+        assert p_m.returncode == 0, p_m.stderr + p_m.stdout
+        rm = json.loads(p_m.stdout)
+        assert rm["status"] == "PASS"
+        assert rm["styles_preserved"] is True
+        assert rm["styled_bookmark_count"] == 3
+        with pymupdf.open(str(out_merge)) as od:
+            rb_m = od.get_toc(simple=False)
+        by_title_m = {r[1]: r[3] for r in rb_m}
+        assert by_title_m["Mục cũ in đậm"].get("bold") is True
+        assert by_title_m["Tên đồng nghĩa cũ"].get("italic") is True
+        assert all(abs(float(a) - e) <= 1e-3 for a, e in zip(by_title_m["Tên đồng nghĩa cũ"]["color"], (0.1, 0.5, 0.2)))
+        assert all(
+            abs(float(a) - e) <= 1e-3
+            for a, e in zip(by_title_m["Mục mới tô màu"]["color"], (0x20 / 255.0, 0x40 / 255.0, 0xA0 / 255.0))
+        )
+
+        # Session cache after --mode merge persists ALL 3 merged styled entries!
+        sess_outline = get_temp_root() / _sha256(seeded_pdf)[:8] / "outline.json"
+        cached = json.loads(sess_outline.read_text(encoding="utf-8"))
+        assert len(cached["entries"]) == 3
+        cached_by_title = {e["title"]: e for e in cached["entries"]}
+        assert cached_by_title["Mục cũ in đậm"]["bold"] is True
+        assert cached_by_title["Tên đồng nghĩa cũ"]["italic"] is True
+
+        # --mode append preserves existing styles too
+        out_app = tmp_path / "out_append_styled.pdf"
+        p_a = _run_cli(
+            "apply",
+            "--pdf",
+            str(seeded_pdf),
+            "--outline",
+            str(new_outline),
+            "--out",
+            str(out_app),
+            "--mode",
+            "append",
+        )
+        assert p_a.returncode == 0, p_a.stderr + p_a.stdout
+        ra = json.loads(p_a.stdout)
+        assert ra["status"] == "PASS"
+        assert ra["styles_preserved"] is True
+        assert ra["styled_bookmark_count"] == 3
+        with pymupdf.open(str(out_app)) as od:
+            rb_a = od.get_toc(simple=False)
+        assert [r[1] for r in rb_a] == ["Mục cũ in đậm", "Tên đồng nghĩa cũ", "Mục mới tô màu"]
+        assert rb_a[0][3].get("bold") is True
+        assert rb_a[1][3].get("italic") is True
+
+
+class TestV130SortOutlineCliAndApplyOrdering:
+    """T015 (US2 / FR-005, FR-006, FR-007, SC-002)."""
+
+    def test_sort_outline_cli_to_apply_alphabetical_zero_warnings_and_cache_ordering(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        from _toc_sanitizer import validate_verification_receipt
+        from vpdf_bookmark import get_temp_root
+
+        src_sha = _sha256(pdf_front_toc_roman)
+        raw_outline = tmp_path / "raw_tap3_sample.json"
+        raw_outline.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "source_sha256": src_sha,
+                    "extraction_tier": "custom",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [
+                        {"level": 1, "title": "Gai chống", "page": 18},
+                        {"level": 1, "title": "Ba kích nhục", "page": 8},
+                        {"level": 1, "title": "Ba kích (rễ)", "page": 7},
+                        {"level": 1, "title": "Dây ruột gà", "page": 7, "italic": True},
+                        {"level": 1, "title": "Dạ cẩm", "page": 12},
+                        {"level": 1, "title": "Đan sâm", "page": 14},
+                        {"level": 1, "title": "Gai (rễ)", "page": 17},
+                        {"level": 1, "title": "Cam thảo nam", "page": 11},
+                        {"level": 1, "title": "Cam thảo (rễ và thân rễ)", "page": 10},
+                        {"level": 1, "title": "Ấu tàu", "page": 5},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        sorted_outline = tmp_path / "az_sorted_outline.json"
+        p_sort = _run_cli(
+            "sort-outline",
+            "--in",
+            str(raw_outline),
+            "--out",
+            str(sorted_outline),
+            "--group-by-letter",
+        )
+        assert p_sort.returncode == 0, p_sort.stderr + p_sort.stdout
+        s_rep = json.loads(p_sort.stdout)
+        assert s_rep["status"] == "OK"
+        assert Path(s_rep["in_file"]).resolve() == raw_outline.resolve()
+        assert Path(s_rep["out_file"]).resolve() == sorted_outline.resolve()
+        assert s_rep["ordering"] == "alphabetical"
+        assert s_rep["group_by_letter"] is True
+        assert s_rep["input_entry_count"] == 10
+        assert s_rep["output_entry_count"] == 16  # 6 letter buckets (Â, B, C, D, Đ, G) + 10 entries
+        assert s_rep["groups_sorted"] == 1
+        assert s_rep["letter_buckets_created"] == 6
+        assert s_rep["styled_entry_count"] == 1
+
+        # Apply sorted A-Z outline -> 0 hierarchy_warnings, styles_preserved == True, cache keeps ordering == alphabetical
+        az_pdf = tmp_path / "az_bookmarked.pdf"
+        p_app = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(sorted_outline),
+            "--out",
+            str(az_pdf),
+        )
+        assert p_app.returncode == 0, p_app.stderr + p_app.stdout
+        rcpt = json.loads(p_app.stdout)
+        assert validate_verification_receipt(rcpt) == []
+        assert rcpt["status"] == "PASS"
+        assert rcpt["hierarchy_warnings"] == []
+        assert not any("lùi trang" in w or "trỏ trước" in w for w in rcpt["warnings"])
+        assert rcpt["styles_preserved"] is True
+        assert rcpt["styled_bookmark_count"] == 1
+
+        sess_outline = get_temp_root() / src_sha[:8] / "outline.json"
+        cached = json.loads(sess_outline.read_text(encoding="utf-8"))
+        assert cached["ordering"] == "alphabetical"
+
+        # CLI --ordering alphabetical overrides an outline with no ordering field
+        p_override = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(raw_outline),
+            "--out",
+            str(tmp_path / "az_override.pdf"),
+            "--ordering",
+            "alphabetical",
+        )
+        assert p_override.returncode == 0, p_override.stderr + p_override.stdout
+        rcpt_ov = json.loads(p_override.stdout)
+        assert rcpt_ov["hierarchy_warnings"] == []
+        cached_ov = json.loads(sess_outline.read_text(encoding="utf-8"))
+        assert cached_ov["ordering"] == "alphabetical"
+
+        # Re-probing the generated A-Z PDF confirms healthy + detected_ordering == alphabetical
+        p_pr = _run_cli("probe", "--pdf", str(az_pdf), "--out", str(tmp_path / "probe_az_out.json"))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        pr = json.loads(p_pr.stdout)
+        assert pr["existing_toc"]["status"] == "healthy"
+        assert pr["existing_toc"]["detected_ordering"] == "alphabetical"
+        assert pr["existing_toc"]["quality_flags"] == []
+
+    @pytest.mark.parametrize(
+        "argv_builder",
+        [
+            lambda raw, pdf, out: ["apply", "--pdf", str(pdf), "--outline", str(raw), "--ordering", "random"],
+            lambda raw, pdf, out: ["apply", "--pdf", str(pdf), "--outline", str(raw), "--ordering", "-bad"],
+            lambda raw, pdf, out: ["sort-outline", "--in", str(raw), "--out", str(out), "--target-level", "-1"],
+            lambda raw, pdf, out: ["sort-outline", "--in", str(raw), "--out", str(out), "--target-level", "0"],
+            lambda raw, pdf, out: ["sort-outline", "--in", str(raw), "--out", str(out), "--target-level", "11"],
+            lambda raw, pdf, out: ["sort-outline", "--in", str(raw), "--out", str(out), "--target-level", "abc"],
+        ],
+    )
+    def test_invalid_ordering_and_target_level_return_structured_exit_2_json(
+        self, pdf_front_toc_roman: Path, tmp_path: Path, argv_builder
+    ) -> None:
+        raw_outline = tmp_path / "valid_for_flag_guard.json"
+        raw_outline.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "extraction_tier": "custom",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [{"level": 1, "title": "Mục 1", "page": 1}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        argv = argv_builder(raw_outline, pdf_front_toc_roman, tmp_path / "unused.json")
+        proc = _run_cli(*argv)
+        assert proc.returncode == 2, f"Expected exit 2 for {argv}, got {proc.returncode}\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+        assert "Traceback" not in proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "ERROR"
+        assert payload["error_code"] == "INVALID_INPUT"
+        assert payload["exit_code"] == 2
+
+
+class TestV130TransientLockResilienceApplyAndJson:
+    """T023 (US3 / FR-010, SC-004)."""
+
+    def test_apply_recovers_from_transient_os_replace_lock_and_cleans_on_persistent_lock(
+        self, pdf_fullscreen: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import time
+
+        from _pdf_writer import apply_outline_to_pdf
+        from vpdf_bookmark import write_json_utf8
+
+        sleeps: list[float] = []
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+
+        # 1. Transient PermissionError x2 on apply -> succeeds on 3rd attempt with 0 stray .tmp.*
+        real_replace = os.replace
+        attempts = {"n": 0}
+
+        def _transient_replace(src, dst):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise PermissionError(13, "OneDrive/DriveFS transient scan lock", dst)
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", _transient_replace)
+
+        out_pdf = tmp_path / "transient_recovered.pdf"
+        doc = pymupdf.open(str(pdf_fullscreen))
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_fullscreen),
+            "extraction_tier": "custom",
+            "chunked": False,
+            "confidence": "high",
+            "entries": [{"level": 1, "title": "Slide 1", "page": 1}],
+        }
+        code, rcpt = apply_outline_to_pdf(
+            doc,
+            source_pdf=pdf_fullscreen,
+            source_sha256_before=_sha256(pdf_fullscreen),
+            outline_doc=outline_doc,
+            encryption_audit={"is_encrypted": False, "needs_pass": False, "authenticated": True, "can_modify": True},
+            out_arg=str(out_pdf),
+        )
+        assert code == 0, rcpt
+        assert rcpt["status"] == "PASS"
+        assert attempts["n"] == 3
+        assert len(sleeps) == 2
+        assert out_pdf.is_file()
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+        # 2. Transient PermissionError x2 on write_json_utf8 -> recovers cleanly
+        j_attempts = {"n": 0}
+        sleeps.clear()
+
+        def _transient_json_replace(src, dst):
+            j_attempts["n"] += 1
+            if j_attempts["n"] <= 2:
+                raise PermissionError(13, "Transient AV lock on JSON", dst)
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", _transient_json_replace)
+        json_target = tmp_path / "recovered_state.json"
+        write_json_utf8(json_target, {"ok": True, "title": "Tiếng Việt NFC"})
+        assert j_attempts["n"] == 3
+        assert len(sleeps) == 2
+        assert json.loads(json_target.read_text(encoding="utf-8"))["ok"] is True
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+        # 3. Persistent PermissionError on write_json_utf8 -> raises & cleans stray .tmp.*
+        sleeps.clear()
+        monkeypatch.setattr(os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError(13, "hard lock", d)))
+        with pytest.raises(PermissionError):
+            write_json_utf8(tmp_path / "hard_locked.json", {"ok": False})
+        assert len(sleeps) == 5
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+        # 4. Persistent lock on apply -> Exit 5 FILE_LOCKED & 0 stray .tmp.*
+        sleeps.clear()
+        doc2 = pymupdf.open(str(pdf_fullscreen))
+        code2, payload2 = apply_outline_to_pdf(
+            doc2,
+            source_pdf=pdf_fullscreen,
+            source_sha256_before=_sha256(pdf_fullscreen),
+            outline_doc=outline_doc,
+            encryption_audit={"is_encrypted": False, "needs_pass": False, "authenticated": True, "can_modify": True},
+            out_arg=str(tmp_path / "persistent_locked.pdf"),
+        )
+        assert code2 == 5
+        assert payload2["error_code"] == "FILE_LOCKED"
+        assert len(sleeps) == 5
+        assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+
+
+
 
 

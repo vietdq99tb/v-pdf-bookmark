@@ -282,3 +282,228 @@ class TestV110ScanAntiBlurbIdentityHAndBullets:
         assert clean_title("Biochemie và Công nghệ 2025 - 2030") == "Biochemie và Công nghệ 2025 - 2030"
         assert decode_span_text("M\xf4c l\xf4c", ".VnTimeH") == "MỤC LỤC"
         assert decode_vni("\xd1ie\xe0u 1: Tie\xe1ng Vie\xe4t") == "Điều 1: Tiếng Việt"
+
+
+class TestV130VietnameseDictionaryCollation:
+    """T012 (US2 / FR-007, SC-002)."""
+
+    def test_vietnamese_sort_key_tap3_parenthetical_vs_compound_pairs(self) -> None:
+        from _vn_encoding import vietnamese_sort_key
+
+        # All 4 Tap 3 parenthetical-vs-compound pairs MUST put base headword + (...) BEFORE longer compound
+        pairs = [
+            ("Ba kích (rễ)", "Ba kích nhục"),
+            ("Bạch cập (thân rễ)", "Bạch cập thái phiến"),
+            ("Cam thảo (rễ và thân rễ)", "Cam thảo nam"),
+            ("Gai (rễ)", "Gai chống"),
+            ("Ba kích (lá)", "Ba kích (rễ)"),
+            ("Ba kích", "Ba kích (lá)"),
+        ]
+        for first, second in pairs:
+            assert vietnamese_sort_key(first) < vietnamese_sort_key(second), (
+                f"Expected {first!r} < {second!r}"
+            )
+
+        # Full shuffled sample from quickstart Scenario B
+        raw = [
+            "Gai chống",
+            "Ba kích nhục",
+            "Bạch cập thái phiến",
+            "Cam thảo nam",
+            "Đan sâm",
+            "Bá tử nhân",
+            "Dây ruột gà",
+            "Ba kích (rễ)",
+            "Bá bệnh",
+            "Ấu tàu",
+            "Bạch cập (thân rễ)",
+            "Gai (rễ)",
+            "Cam thảo (rễ và thân rễ)",
+            "Ba kích (lá)",
+            "Dạ cẩm",
+        ]
+        ordered = sorted(raw, key=vietnamese_sort_key)
+        assert ordered == [
+            "Ấu tàu",
+            "Ba kích (lá)",
+            "Ba kích (rễ)",
+            "Ba kích nhục",
+            "Bá bệnh",
+            "Bá tử nhân",
+            "Bạch cập (thân rễ)",
+            "Bạch cập thái phiến",
+            "Cam thảo (rễ và thân rễ)",
+            "Cam thảo nam",
+            "Dạ cẩm",
+            "Dây ruột gà",
+            "Đan sâm",
+            "Gai (rễ)",
+            "Gai chống",
+        ]
+
+    def test_vietnamese_sort_key_alphabet_tones_nfd_digits_and_stereochemical_prefixes(self) -> None:
+        from _vn_encoding import vietnamese_letter_bucket, vietnamese_sort_key
+
+        # Vietnamese primary letter order: A < Ă < Â, D < Đ, E < Ê, O < Ô < Ơ, U < Ư
+        assert sorted(["Ân", "Ăn", "An"], key=vietnamese_sort_key) == ["An", "Ăn", "Ân"]
+        assert sorted(["Đa", "Da"], key=vietnamese_sort_key) == ["Da", "Đa"]
+        assert sorted(["Êm", "Em"], key=vietnamese_sort_key) == ["Em", "Êm"]
+        assert sorted(["Ơn", "Ông", "Ong"], key=vietnamese_sort_key) == ["Ong", "Ông", "Ơn"]
+        assert sorted(["Ước", "Uống"], key=vietnamese_sort_key) == ["Uống", "Ước"]
+
+        # Tone tie-breakers: ngang < huyền < hỏi < ngã < sắc < nặng
+        tones = ["Bạ", "Bá", "Bã", "Bả", "Bà", "Ba"]
+        assert sorted(tones, key=vietnamese_sort_key) == ["Ba", "Bà", "Bả", "Bã", "Bá", "Bạ"]
+
+        # NFD vs NFC equivalence
+        nfd_item = unicodedata.normalize("NFD", "Đan sâm (rễ)")
+        nfc_item = unicodedata.normalize("NFC", "Đan sâm (rễ)")
+        assert vietnamese_sort_key(nfd_item) == vietnamese_sort_key(nfc_item)
+
+        # Leading digits & stereochemical prefixes stay deterministic
+        chem = ["all-rac-Alpha Tocopherol", "2-Propanol", "(±)-Menthol", "Acid ascorbic"]
+        chem_sorted = sorted(chem, key=vietnamese_sort_key)
+        assert chem_sorted[0] == "2-Propanol"
+        assert chem_sorted.index("Acid ascorbic") < chem_sorted.index("all-rac-Alpha Tocopherol")
+        assert chem_sorted[-1] == "(±)-Menthol"
+
+        # vietnamese_letter_bucket preserves diacritic letters (Ă, Â, Đ, Ê, Ô, Ơ, Ư), strips tones, and maps digits to '#'
+        assert vietnamese_letter_bucket("Ba kích (rễ)") == "B"
+        assert vietnamese_letter_bucket("Ấu tàu") == "Â"
+        assert vietnamese_letter_bucket("Ăn kiêng") == "Ă"
+        assert vietnamese_letter_bucket("Đan sâm") == "Đ"
+        assert vietnamese_letter_bucket("Dạ cẩm") == "D"
+        assert vietnamese_letter_bucket("Ếch đồng") == "Ê"
+        assert vietnamese_letter_bucket("Ổi (lá)") == "Ô"
+        assert vietnamese_letter_bucket("Ớt (quả)") == "Ơ"
+        assert vietnamese_letter_bucket("Ứng dụng") == "Ư"
+        assert vietnamese_letter_bucket("all-rac-Alpha Tocopherol") == "A"
+        assert vietnamese_letter_bucket("(±)-Menthol") == "M"
+        assert vietnamese_letter_bucket("2-Propanol") == "#"
+        assert vietnamese_letter_bucket("---") == "#"
+
+
+class TestV130TransientFileLockRetry:
+    """T022 (US3 / FR-010, SC-004)."""
+
+    def test_atomic_replace_with_retry_unlocked_transient_persistent_and_non_lock(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import errno
+        import os
+
+        from _vn_encoding import (
+            DEFAULT_REPLACE_RETRY_DELAYS,
+            DEFAULT_UNLINK_RETRY_DELAYS,
+            atomic_replace_with_retry,
+            unlink_with_retry,
+        )
+
+        # Verify bounded policy defaults per data-model.md TransientRetryConfig
+        assert DEFAULT_REPLACE_RETRY_DELAYS == (0.15, 0.30, 0.60, 1.00, 1.50)
+        assert sum(DEFAULT_REPLACE_RETRY_DELAYS) <= 4.0
+        assert DEFAULT_UNLINK_RETRY_DELAYS == (0.10, 0.25, 0.50)
+
+        # 1. Unlocked path: 0 sleeps, returns 0 retries
+        src1 = tmp_path / "src1.tmp"
+        dst1 = tmp_path / "dst1.txt"
+        src1.write_text("hello", encoding="utf-8")
+        sleeps: list[float] = []
+        retries = atomic_replace_with_retry(src1, dst1, sleep_fn=sleeps.append)
+        assert retries == 0
+        assert sleeps == []
+        assert dst1.read_text(encoding="utf-8") == "hello"
+        assert not src1.exists()
+
+        # 2. 2 transient locks (PermissionError then WinError 32 OSError) -> recovers on attempt 3
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def _flaky_replace(s, d):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError(errno.EACCES, "Access denied", d)
+            if calls["n"] == 2:
+                err = OSError(errno.EACCES, "Sharing violation", d)
+                err.winerror = 32
+                raise err
+            return real_replace(s, d)
+
+        monkeypatch.setattr(os, "replace", _flaky_replace)
+        src2 = tmp_path / "src2.tmp"
+        dst2 = tmp_path / "dst2.txt"
+        src2.write_text("recovered", encoding="utf-8")
+        sleeps2: list[float] = []
+        retries2 = atomic_replace_with_retry(src2, dst2, sleep_fn=sleeps2.append)
+        assert retries2 == 2
+        assert sleeps2 == [0.15, 0.30]
+        assert dst2.read_text(encoding="utf-8") == "recovered"
+
+        # 3. Persistent lock -> exhausts all 5 delays (6 attempts total) then re-raises
+        def _always_locked(s, d):
+            err = OSError(errno.EACCES, "WinError 5 Access denied", d)
+            err.winerror = 5
+            raise err
+
+        monkeypatch.setattr(os, "replace", _always_locked)
+        src3 = tmp_path / "src3.tmp"
+        dst3 = tmp_path / "dst3.txt"
+        src3.write_text("locked", encoding="utf-8")
+        sleeps3: list[float] = []
+        with pytest.raises(OSError):
+            atomic_replace_with_retry(src3, dst3, sleep_fn=sleeps3.append)
+        assert sleeps3 == list(DEFAULT_REPLACE_RETRY_DELAYS)
+
+        # 4. Non-lock OSError (ENOSPC / ENOENT) -> re-raises immediately with 0 retries / 0 sleeps
+        for code in (errno.ENOSPC, errno.ENOENT):
+            def _non_lock(s, d, c=code):
+                raise OSError(c, "Non-lock OS error", d)
+
+            monkeypatch.setattr(os, "replace", _non_lock)
+            sleeps_nl: list[float] = []
+            with pytest.raises(OSError) as exc_info:
+                atomic_replace_with_retry(src3, dst3, sleep_fn=sleeps_nl.append)
+            assert exc_info.value.errno == code
+            assert sleeps_nl == []
+
+        monkeypatch.undo()
+
+        # 5. unlink_with_retry: unlocked, missing, transient lock recovery, persistent lock -> False, non-lock -> 0 sleeps
+        f_ok = tmp_path / "del_ok.tmp"
+        f_ok.write_text("x", encoding="utf-8")
+        u_sleeps: list[float] = []
+        assert unlink_with_retry(f_ok, sleep_fn=u_sleeps.append) is True
+        assert u_sleeps == []
+        assert not f_ok.exists()
+        # Already missing file returns True with 0 sleeps
+        assert unlink_with_retry(f_ok, sleep_fn=u_sleeps.append) is True
+        assert u_sleeps == []
+
+        real_unlink = os.unlink
+        u_calls = {"n": 0}
+
+        def _flaky_unlink(p):
+            u_calls["n"] += 1
+            if u_calls["n"] <= 2:
+                raise PermissionError(errno.EACCES, "AV scanning", p)
+            return real_unlink(p)
+
+        monkeypatch.setattr(os, "unlink", _flaky_unlink)
+        f_rec = tmp_path / "del_rec.tmp"
+        f_rec.write_text("y", encoding="utf-8")
+        u_sleeps2: list[float] = []
+        assert unlink_with_retry(f_rec, sleep_fn=u_sleeps2.append) is True
+        assert u_sleeps2 == [0.10, 0.25]
+        assert not f_rec.exists()
+
+        monkeypatch.setattr(os, "unlink", lambda p: (_ for _ in ()).throw(PermissionError(errno.EACCES, "locked", p)))
+        u_sleeps3: list[float] = []
+        assert unlink_with_retry(tmp_path / "still_locked.tmp", sleep_fn=u_sleeps3.append) is False
+        assert u_sleeps3 == list(DEFAULT_UNLINK_RETRY_DELAYS)
+
+        monkeypatch.setattr(os, "unlink", lambda p: (_ for _ in ()).throw(OSError(errno.ENOSPC, "disk full", p)))
+        u_sleeps4: list[float] = []
+        assert unlink_with_retry(tmp_path / "enospc.tmp", sleep_fn=u_sleeps4.append) is False
+        assert u_sleeps4 == []
+
+
