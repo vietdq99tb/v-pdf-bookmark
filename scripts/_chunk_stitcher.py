@@ -6,6 +6,7 @@ specs/001-auto-pdf-bookmark/data-model.md.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -565,6 +566,268 @@ def verify_anchors(
         "monotonic_rate": monotonic_rate,
         "segments": segments,
         "anchor_results": anchor_results,
+        "anomalies": anomalies,
+    }
+
+
+def _identify_outline_toc_pages(
+    page_texts: dict[int, list[str]],
+    entries: Sequence[dict[str, Any]],
+    *,
+    local_window: int = 2,
+) -> set[int]:
+    """Identify ToC/Index pages during full-tree outline verification with an
+    anti-self-exclusion guard protecting multi-heading body pages (FR-012 / research.md R5).
+
+    A leaderless page is marked as a ToC page ONLY when it matches >= 3 distinct outline
+    entries whose expected_page is far from that page: abs(expected_page - pnum) > max(3, local_window).
+    """
+    toc_pages: set[int] = set()
+    far_margin = max(3, int(local_window))
+
+    # Precompute distinct normalized entries with their expected pages & token sets
+    distinct_entries: list[tuple[str, int, set[str]]] = []
+    seen_folds: set[str] = set()
+    for entry in entries:
+        ct = clean_title(str(entry.get("title", "")))
+        if len(ct) < 4:
+            continue
+        fold = strip_vietnamese_diacritics(ct)
+        if not fold or fold in seen_folds:
+            continue
+        seen_folds.add(fold)
+        toks = set(_normalize_match_tokens(ct))
+        if toks:
+            distinct_entries.append((ct, int(entry.get("page", 1)), toks))
+
+    for pnum, lines in page_texts.items():
+        if any(_TOC_HEADER_RE.match(ln) for ln in lines[:4]):
+            toc_pages.add(pnum)
+            continue
+        leader_count = sum(1 for ln in lines if _DOT_LEADER_RE.search(ln))
+        if len(lines) >= 4 and leader_count >= 3:
+            toc_pages.add(pnum)
+            continue
+        if len(distinct_entries) >= 3 and len(lines) >= 3:
+            top_lines = lines[:40]
+            page_tokens: set[str] = set()
+            for ln in top_lines:
+                page_tokens.update(_normalize_match_tokens(ln))
+            matched_far = 0
+            for atitle, exp_pg, a_toks in distinct_entries:
+                if abs(exp_pg - pnum) <= far_margin:
+                    continue
+                # Fast token overlap prefilter before full _line_similarity scan
+                if len(a_toks & page_tokens) < max(1, int(math.ceil(0.6 * len(a_toks)))):
+                    continue
+                if any(_line_similarity(atitle, ln) >= 0.80 for ln in top_lines):
+                    matched_far += 1
+                    if matched_far >= 3:
+                        toc_pages.add(pnum)
+                        break
+    return toc_pages
+
+
+def verify_outline_entries(
+    doc: pymupdf.Document,
+    outline_doc: dict[str, Any],
+    *,
+    source_pdf: Path | str,
+    local_window: int = 2,
+    wide_window: int = 25,
+) -> dict[str, Any]:
+    """Deterministically verify 100% of entries in a BookmarkOutlineDocument against body text
+    on digital PDFs without mutating outline_doc or any original title (FR-012).
+    """
+    loc_w = int(local_window)
+    wide_w = int(wide_window)
+    if loc_w < 0:
+        raise ValueError(f"Tham số --local-window phải >= 0 (nhận được {loc_w}).")
+    if wide_w < 1:
+        raise ValueError(f"Tham số --window phải >= 1 (nhận được {wide_w}).")
+
+    entries = outline_doc.get("entries") or []
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Danh sách entries trong outline.json không được rỗng.")
+
+    page_count = doc.page_count
+    page_texts: dict[int, list[str]] = {}
+    page_frags: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+    has_page_labels = bool(get_page_labels_safe(doc))
+    page_labels_map: dict[int, str] = {}
+
+    for idx in range(page_count):
+        pg = doc[idx]
+        pnum = idx + 1
+        frags = _extract_decoded_fragments(pg)
+        page_frags[pnum] = (float(pg.rect.height), frags)
+        if frags:
+            ordered = sorted(frags, key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
+            page_texts[pnum] = [f["text"] for f in ordered if f["text"]]
+        else:
+            txt, _ = extract_page_decoded_text(pg)
+            page_texts[pnum] = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if has_page_labels:
+            try:
+                page_labels_map[pnum] = str(pg.get_label() or "")
+            except Exception:
+                page_labels_map[pnum] = ""
+
+    chrome_positions, _ = _detect_sliding_window_chrome(page_frags)
+
+    size_weights: Counter[float] = Counter()
+    for pnum, (_h, frags) in page_frags.items():
+        for f_idx, frag in enumerate(frags):
+            if (pnum, f_idx) in chrome_positions or abs(frag["dir"][1]) > 0.05:
+                continue
+            txt = frag["text"].strip()
+            if len(txt) < 3:
+                continue
+            bucket = round(float(frag["font_size"]) * 2.0) / 2.0
+            size_weights[bucket] += len(txt)
+    modal_body_size = size_weights.most_common(1)[0][0] if size_weights else 11.0
+
+    toc_pages = _identify_outline_toc_pages(page_texts, entries, local_window=loc_w)
+    all_pages = list(range(1, page_count + 1))
+
+    entry_results: list[dict[str, Any]] = []
+    anomalies: list[str] = []
+    exact_count = 0
+    shifted_count = 0
+    misplaced_count = 0
+    unmatched_count = 0
+
+    for idx, entry in enumerate(entries):
+        orig_title = str(entry["title"])
+        lvl = int(entry["level"])
+        expected_page = int(entry["page"])
+        printed_page = entry.get("printed_page")
+        printed_raw = str(printed_page).strip() if isinstance(printed_page, str) else ""
+
+        # Allow explicit ToC/Index bookmark entries (e.g. "Mục lục") to match their own header page
+        entry_toc_excl = set() if _TOC_HEADER_RE.match(clean_title(orig_title)) else toc_pages
+        match_kw = {
+            "printed_raw": printed_raw,
+            "page_frags": page_frags,
+            "chrome_positions": chrome_positions,
+            "modal_body_size": modal_body_size,
+            "page_labels_map": page_labels_map,
+        }
+
+        lo = max(1, expected_page - loc_w)
+        hi = min(page_count, expected_page + loc_w)
+        local_pages = list(range(lo, hi + 1))
+        matched_page, sim, label_corr = _best_page_match(
+            orig_title,
+            page_texts,
+            entry_toc_excl,
+            local_pages,
+            preferred_page=expected_page,
+            **match_kw,
+        )
+
+        if matched_page is not None:
+            drift = int(matched_page) - expected_page
+            if drift == 0:
+                status = "exact"
+                exact_count += 1
+                suggested_page = None
+                warning = None
+            else:
+                status = "shifted"
+                shifted_count += 1
+                suggested_page = matched_page
+                warning = (
+                    f"Mục [{idx}] '{orig_title}' lệch cục bộ {drift:+d} trang "
+                    f"(dự kiến tr. {expected_page}, khớp thân bài tại tr. {matched_page})."
+                )
+                anomalies.append(warning)
+        else:
+            local_set = set(local_pages)
+            w_lo = max(1, expected_page - wide_w)
+            w_hi = min(page_count, expected_page + wide_w)
+            wide_pages = [p for p in range(w_lo, w_hi + 1) if p not in local_set]
+            matched_page, sim, label_corr = _best_page_match(
+                orig_title,
+                page_texts,
+                entry_toc_excl,
+                wide_pages,
+                preferred_page=expected_page,
+                **match_kw,
+            )
+            if matched_page is None:
+                searched_set = local_set | set(wide_pages)
+                rest_pages = [p for p in all_pages if p not in searched_set]
+                if rest_pages:
+                    matched_page, sim, label_corr = _best_page_match(
+                        orig_title,
+                        page_texts,
+                        entry_toc_excl,
+                        rest_pages,
+                        preferred_page=expected_page,
+                        **match_kw,
+                    )
+
+            if matched_page is not None:
+                drift = int(matched_page) - expected_page
+                status = "misplaced"
+                misplaced_count += 1
+                suggested_page = matched_page
+                warning = (
+                    f"Mục [{idx}] '{orig_title}' đặt sai trang ({drift:+d} trang: "
+                    f"dự kiến tr. {expected_page}, khớp thân bài tại tr. {matched_page})."
+                )
+                anomalies.append(warning)
+            else:
+                drift = None
+                status = "unmatched"
+                unmatched_count += 1
+                suggested_page = None
+                sim = 0.0
+                label_corr = False
+                warning = (
+                    f"Không tìm thấy mục [{idx}] '{orig_title}' "
+                    f"(dự kiến tr. {expected_page}) trong lớp chữ thân bài."
+                )
+                anomalies.append(warning)
+
+        entry_results.append(
+            {
+                "index": idx,
+                "level": lvl,
+                "title": orig_title,
+                "expected_page": expected_page,
+                "printed_page": printed_page if isinstance(printed_page, str) else None,
+                "status": status,
+                "matched_page": matched_page,
+                "suggested_page": suggested_page,
+                "drift": drift,
+                "similarity": round(float(sim), 4),
+                "page_label_corroborated": bool(label_corr),
+                "warning": warning,
+            }
+        )
+
+    entries_checked = len(entry_results)
+    verified_rate = round(exact_count / entries_checked, 4) if entries_checked > 0 else 0.0
+    locatable_rate = (
+        round((exact_count + shifted_count + misplaced_count) / entries_checked, 4)
+        if entries_checked > 0
+        else 0.0
+    )
+
+    return {
+        "mode": "outline",
+        "source_pdf": str(Path(source_pdf).resolve()),
+        "entries_checked": entries_checked,
+        "exact_count": exact_count,
+        "shifted_count": shifted_count,
+        "misplaced_count": misplaced_count,
+        "unmatched_count": unmatched_count,
+        "verified_rate": verified_rate,
+        "locatable_rate": locatable_rate,
+        "local_window": loc_w,
+        "entry_results": entry_results,
         "anomalies": anomalies,
     }
 

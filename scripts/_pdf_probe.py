@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import math
 import re
+import statistics
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 
+from _toc_sanitizer import normalize_levels_stack
 from _vn_encoding import (
     assess_text_layer_health,
     clean_title,
@@ -349,50 +352,198 @@ _TOC_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _TOC_LITERAL_ESCAPE_RE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})")
 _TOC_SCANNER_BULLET_TRAIL_RE = re.compile(r"[\u2219\u00b7\u2022\u25cf\u25aa]\s*$")
 _TOC_SCANNER_BULLET_RUN_RE = re.compile(r"[\u2219\u00b7\u2022\u25cf\u25aa]{2,}")
+_TOC_LEADING_LIST_PAREN_RE = re.compile(
+    r"^\s*(?:\d{1,3}|[a-zA-ZđĐ]|[ivxlcdmIVXLCDM]{1,6})\)\s+"
+)
+_TOC_APPENDIX_PREFIX_RE = re.compile(r"^\s*PL-\d+[A-Za-z0-9.\-]*\b", re.IGNORECASE)
+_TOC_EMBEDDED_PAGE_REF_RE = re.compile(
+    r"\(\s*(?:tr|trang|page|p)\.?\s*\d{1,5}\s*\)", re.IGNORECASE
+)
+_TOC_LEADER_PAGE_END_RE = re.compile(r"(?:\.{3,}|\u2026+)\s*\d{1,5}\s*$")
+_TOC_RAW_SPLIT_COMBINING_RE = re.compile(r"\s+[\u0300-\u036f]")
+_TOC_SPLIT_VN_DIPHTHONG_RE = re.compile(
+    r"(?:iế|iề|iể|iễ|iệ|yế|yề|yể|yễ|yệ|uố|uồ|uổ|uỗ|uộ|ướ|ườ|ưở|ưỡ|ượ)\s+"
+    r"(?:c|ch|i|m|n|ng|nh|o|p|t|u|y)\b",
+    re.IGNORECASE,
+)
+_TOC_SPLIT_VN_HOA_RE = re.compile(r"\b(?:hó|hò|hỏ|hõ|họ)\s+a\b", re.IGNORECASE)
+_TOC_SPLIT_VN_THUY_RE = re.compile(r"\b(?:thú|thù|thủ|thũ|thụ)\s+y\b", re.IGNORECASE)
+_TOC_ORPHAN_PUNCT_RE = re.compile(r"^\s*[,.;:)\]]|\(\s*$")
+_TOC_LOWER_LIST_MARKER_RE = re.compile(r"^(?:[a-zđ]|[ivxlcdm]{1,6})\s*[.)]\s+\S")
+_TOC_LOWER_TECH_PREFIX_RE = re.compile(
+    r"^(?:pH|pK[ab]?|mRNA|tRNA|rRNA|cDNA|dNTP|miRNA|siRNA|dsDNA|ssDNA|"
+    r"in\s+vitro|in\s+vivo|cis-|trans-|tert-|sec-|iso-|neo-|"
+    r"[nompdl]-|[αβγδ]-)\b"
+)
+_TOC_MALFORMED_CORE_REASONS = frozenset(
+    {
+        "unbalanced_parens",
+        "appendix_code_prefix",
+        "embedded_page_ref",
+        "split_vn_syllable",
+        "orphan_fragment",
+    }
+)
 
 
-def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
-    """Deeply audit pre-existing outline into empty | healthy | flat | broken with quality_flags (FR-003)."""
+def _has_unbalanced_parens(text: str) -> bool:
+    """Return True if parentheses in title are unbalanced, ignoring valid list prefixes like '1) ' or 'a) '."""
+    stripped = _TOC_LEADING_LIST_PAREN_RE.sub("", text, count=1)
+    depth = 0
+    for ch in stripped:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+    return depth != 0
+
+
+def _classify_malformed_title_reasons(raw_title: str, nfc_title: str) -> list[str]:
+    """Return deterministic diagnostic reason codes for a bookmark title."""
+    reasons: list[str] = []
+    if _has_unbalanced_parens(nfc_title):
+        reasons.append("unbalanced_parens")
+    if _TOC_APPENDIX_PREFIX_RE.match(nfc_title):
+        reasons.append("appendix_code_prefix")
+    if _TOC_EMBEDDED_PAGE_REF_RE.search(nfc_title) or _TOC_LEADER_PAGE_END_RE.search(nfc_title):
+        reasons.append("embedded_page_ref")
+    if (
+        _TOC_RAW_SPLIT_COMBINING_RE.search(raw_title)
+        or _TOC_SPLIT_VN_DIPHTHONG_RE.search(nfc_title)
+        or _TOC_SPLIT_VN_HOA_RE.search(nfc_title)
+        or _TOC_SPLIT_VN_THUY_RE.search(nfc_title)
+    ):
+        reasons.append("split_vn_syllable")
+
+    is_orphan = bool(_TOC_ORPHAN_PUNCT_RE.search(nfc_title))
+    if not is_orphan and nfc_title and nfc_title[0].islower():
+        if not _TOC_LOWER_LIST_MARKER_RE.match(nfc_title) and not _TOC_LOWER_TECH_PREFIX_RE.match(nfc_title):
+            is_orphan = True
+    if is_orphan:
+        reasons.append("orphan_fragment")
+
+    if _TOC_SCANNER_BULLET_TRAIL_RE.search(raw_title) or _TOC_SCANNER_BULLET_RUN_RE.search(raw_title):
+        reasons.append("scanner_bullet")
+    if _TOC_CONTROL_CHAR_RE.search(raw_title) or _TOC_LITERAL_ESCAPE_RE.search(raw_title):
+        reasons.append("control_or_escape")
+    return reasons
+
+
+def _empty_audit_counts() -> dict[str, int]:
+    return {
+        "non_nfc_count": 0,
+        "backward_jump_count": 0,
+        "sibling_backward_count": 0,
+        "child_before_parent_count": 0,
+        "malformed_title_count": 0,
+        "large_gap_count": 0,
+        "max_uncovered_gap": 0,
+        "collapsed_parent_count": 0,
+        "nonzero_zoom_count": 0,
+    }
+
+
+def _analyze_existing_toc(
+    doc: pymupdf.Document,
+    *,
+    page_mode: str | None = None,
+) -> dict[str, Any]:
+    """Full-tree (100% node) analyzer powering both audit_existing_toc and inspect_existing_toc."""
     raw_toc_full = doc.get_toc(simple=False) or []
     count = len(raw_toc_full)
+    page_count = doc.page_count
+    eff_page_mode = get_page_mode(doc) if page_mode is None else str(page_mode).lstrip("/")
+
     if count == 0:
-        return {
+        audit_counts = _empty_audit_counts()
+        summary = {
             "status": "empty",
             "quality_flags": [],
+            "ux_flags": [],
+            "audit_counts": audit_counts,
             "count": 0,
             "max_depth": 0,
             "invalid_page_count": 0,
             "sample": [],
         }
+        report = {
+            "status": "empty",
+            "count": 0,
+            "max_depth": 0,
+            "page_count": page_count,
+            "page_mode": eff_page_mode,
+            "quality_flags": [],
+            "ux_flags": [],
+            "audit_counts": dict(audit_counts),
+            "level_counts": {},
+            "invalid_page_entries": [],
+            "non_nfc_entries": [],
+            "backward_jumps": [],
+            "malformed_entries": [],
+            "uncovered_gaps": [],
+            "top_gaps": [],
+        }
+        return {"summary": summary, "report": report, "raw_toc_full": raw_toc_full}
 
-    page_count = doc.page_count
     max_depth = max(int(item[0]) for item in raw_toc_full)
     invalid_pages = 0
     unique_pages: set[int] = set()
     flags_set: set[str] = set()
+    ux_flags_set: set[str] = set()
     scanner_bullet_hits = 0
     to_y_vals: list[float] = []
     valid_page_heights: list[float] = []
 
-    for item in raw_toc_full:
+    level_counter: Counter[int] = Counter()
+    invalid_page_entries: list[dict[str, Any]] = []
+    non_nfc_entries: list[dict[str, Any]] = []
+    backward_jumps: list[dict[str, Any]] = []
+    malformed_entries: list[dict[str, Any]] = []
+
+    non_nfc_count = 0
+    backward_jump_count = 0
+    sibling_backward_count = 0
+    child_before_parent_count = 0
+    malformed_title_count = 0
+    collapsed_parent_count = 0
+    nonzero_zoom_count = 0
+
+    active_by_level: dict[int, tuple[int, str, int]] = {}
+    prev_valid: tuple[int, int, str, int] | None = None
+
+    for idx, item in enumerate(raw_toc_full):
+        lvl = int(item[0])
         raw_title = str(item[1])
+        nfc_title = normalize_nfc(raw_title).strip()
         pg = int(item[2])
         dest = item[3] if len(item) >= 4 and isinstance(item[3], dict) else {}
         kind = dest.get("kind", pymupdf.LINK_GOTO)
+        level_counter[lvl] += 1
 
-        if 1 <= pg <= page_count:
+        is_valid_page = 1 <= pg <= page_count
+        if is_valid_page:
             unique_pages.add(pg)
         else:
             invalid_pages += 1
+            invalid_page_entries.append(
+                {
+                    "index": idx,
+                    "level": lvl,
+                    "raw_title": raw_title,
+                    "raw_page": pg,
+                }
+            )
 
         # 1. Dead or unresolved destination check
         if kind in (pymupdf.LINK_NONE, 0):
             flags_set.add("dead_dest")
         elif kind == pymupdf.LINK_NAMED:
             dest_pg = dest.get("page", -1)
-            if not (1 <= pg <= page_count) or (isinstance(dest_pg, int) and dest_pg < 0):
+            if not is_valid_page or (isinstance(dest_pg, int) and dest_pg < 0):
                 flags_set.add("dead_dest")
-        elif not (1 <= pg <= page_count):
+        elif not is_valid_page:
             flags_set.add("dead_dest")
 
         # 2. Control/NUL characters or literal \u00xx/\x00 escapes in raw title
@@ -406,8 +557,101 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
             scanner_bullet_hits += 1
             flags_set.add("scanner_bullet_title")
 
-        # 4. Collect destination Y coordinate for abnormal_fixed_y check
-        if 1 <= pg <= page_count and kind == pymupdf.LINK_GOTO:
+        # 4. Non-NFC Unicode check across 100% of nodes
+        if not unicodedata.is_normalized("NFC", raw_title):
+            non_nfc_count += 1
+            flags_set.add("non_nfc_title")
+            non_nfc_entries.append(
+                {
+                    "index": idx,
+                    "level": lvl,
+                    "page": pg,
+                    "raw_title": raw_title,
+                    "nfc_title": normalize_nfc(raw_title),
+                }
+            )
+
+        # 5. Malformed / fragment / appendix-code / embedded-page / split-Vietnamese-syllable title check
+        title_reasons = _classify_malformed_title_reasons(raw_title, nfc_title)
+        if title_reasons:
+            malformed_entries.append(
+                {
+                    "index": idx,
+                    "level": lvl,
+                    "page": pg,
+                    "raw_title": raw_title,
+                    "reasons": title_reasons,
+                }
+            )
+            if set(title_reasons) & _TOC_MALFORMED_CORE_REASONS:
+                malformed_title_count += 1
+                flags_set.add("malformed_or_fragment_title")
+
+        # 6. Monotonicity check across 100% of valid-page nodes
+        if is_valid_page:
+            emitted_ref_indices: set[int] = set()
+            if lvl > 1:
+                parent_lvl = max((k for k in active_by_level if k < lvl), default=None)
+                if parent_lvl is not None:
+                    p_idx, p_title, p_pg = active_by_level[parent_lvl]
+                    if pg < p_pg:
+                        child_before_parent_count += 1
+                        emitted_ref_indices.add(p_idx)
+                        backward_jumps.append(
+                            {
+                                "index": idx,
+                                "kind": "child_before_parent",
+                                "level": lvl,
+                                "title": nfc_title,
+                                "page": pg,
+                                "ref_index": p_idx,
+                                "ref_level": parent_lvl,
+                                "ref_title": p_title,
+                                "ref_page": p_pg,
+                            }
+                        )
+
+            prev_sib = active_by_level.get(lvl)
+            if prev_sib is not None and pg < prev_sib[2]:
+                sibling_backward_count += 1
+                emitted_ref_indices.add(prev_sib[0])
+                backward_jumps.append(
+                    {
+                        "index": idx,
+                        "kind": "sibling_backward",
+                        "level": lvl,
+                        "title": nfc_title,
+                        "page": pg,
+                        "ref_index": prev_sib[0],
+                        "ref_level": lvl,
+                        "ref_title": prev_sib[1],
+                        "ref_page": prev_sib[2],
+                    }
+                )
+
+            if prev_valid is not None and pg < prev_valid[3]:
+                backward_jump_count += 1
+                if prev_valid[0] not in emitted_ref_indices:
+                    backward_jumps.append(
+                        {
+                            "index": idx,
+                            "kind": "previous_entry_backward",
+                            "level": lvl,
+                            "title": nfc_title,
+                            "page": pg,
+                            "ref_index": prev_valid[0],
+                            "ref_level": prev_valid[1],
+                            "ref_title": prev_valid[2],
+                            "ref_page": prev_valid[3],
+                        }
+                    )
+
+            active_by_level = {k: v for k, v in active_by_level.items() if k < lvl}
+            active_by_level[lvl] = (idx, nfc_title, pg)
+            prev_valid = (idx, lvl, nfc_title, pg)
+
+        # 7. Collect destination Y coordinate and nonzero zoom check
+        if is_valid_page and kind == pymupdf.LINK_GOTO:
             to_pt = dest.get("to")
             if to_pt is not None:
                 y_coord: float | None = None
@@ -419,6 +663,23 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
                     to_y_vals.append(round(y_coord, 1))
                     valid_page_heights.append(float(doc[pg - 1].rect.height))
 
+            zoom_val = dest.get("zoom", 0.0)
+            if zoom_val is not None:
+                try:
+                    zf = float(zoom_val)
+                    if math.isfinite(zf) and round(zf, 3) != 0.0:
+                        nonzero_zoom_count += 1
+                except (TypeError, ValueError):
+                    pass
+
+        # 8. Collapsed parent count (for uncollapsed_large_outline UX check)
+        is_parent = (idx + 1 < count) and (int(raw_toc_full[idx + 1][0]) > lvl)
+        if is_parent and dest.get("collapse") is True:
+            collapsed_parent_count += 1
+
+    if backward_jump_count > 0 or sibling_backward_count > 0 or child_before_parent_count > 0:
+        flags_set.add("non_monotonic_outline")
+
     # Gate abnormal_fixed_y strictly on count >= 3, >= 80% identical Y, AND (y < 0.0 or y > 0.40 * page_h)
     # so valid PyMuPDF page-level zoom=0 outlines (to.y == 0.0 or 36.0) ALWAYS produce quality_flags == [].
     if count >= 3 and len(to_y_vals) >= 3 and valid_page_heights:
@@ -428,10 +689,59 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
         if (freq / len(to_y_vals)) >= 0.80 and (top_y < 0.0 or top_y > ref_page_height * 0.40):
             flags_set.add("abnormal_fixed_y")
 
-    quality_flags = sorted(flags_set)
-    sample = [[int(i[0]), normalize_nfc(str(i[1])), int(i[2])] for i in raw_toc_full[:15]]
+    # 9. Anomalous large uncovered page-gap check (4-condition zero-false-positive gate)
+    sorted_pages = sorted(unique_pages)
+    all_gaps: list[dict[str, int]] = []
+    if sorted_pages:
+        if sorted_pages[0] > 1:
+            all_gaps.append({"start_page": 1, "end_page": sorted_pages[0], "span": sorted_pages[0] - 1})
+        for a, b in zip(sorted_pages, sorted_pages[1:]):
+            all_gaps.append({"start_page": a, "end_page": b, "span": b - a})
+        if sorted_pages[-1] < page_count:
+            all_gaps.append(
+                {"start_page": sorted_pages[-1], "end_page": page_count, "span": page_count - sorted_pages[-1]}
+            )
 
-    # Broken outline heuristics: severe quality flags, trivially 1-2 placeholder nodes, invalid pages, or all p.1
+    consecutive_diffs = [b - a for a, b in zip(sorted_pages, sorted_pages[1:])]
+    median_gap = float(statistics.median(consecutive_diffs)) if consecutive_diffs else 1.0
+    max_uncovered_gap = max((g["span"] for g in all_gaps), default=0)
+
+    uncovered_gaps: list[dict[str, int]] = []
+    if page_count >= 100 and count >= 10:
+        gap_threshold = max(50.0, 5.0 * max(1.0, median_gap))
+        uncovered_gaps = [g for g in all_gaps if g["span"] >= gap_threshold]
+        uncovered_gaps.sort(key=lambda g: (-g["span"], g["start_page"]))
+
+    large_gap_count = len(uncovered_gaps)
+    if large_gap_count > 0:
+        flags_set.add("large_uncovered_gap")
+
+    top_gaps = sorted((g for g in all_gaps if g["span"] > 0), key=lambda g: (-g["span"], g["start_page"]))[:5]
+
+    # 10. Separate UX suggestion flags (NEVER downgrade "healthy" to "degraded")
+    if eff_page_mode in ("", "UseNone"):
+        ux_flags_set.add("missing_page_mode_outlines")
+    if count > 25 and max_depth >= 2 and collapsed_parent_count == 0:
+        ux_flags_set.add("uncollapsed_large_outline")
+    if nonzero_zoom_count > 0:
+        ux_flags_set.add("nonzero_zoom_dest")
+
+    quality_flags = sorted(flags_set)
+    ux_flags = sorted(ux_flags_set)
+    sample = [[int(i[0]), normalize_nfc(str(i[1])), int(i[2])] for i in raw_toc_full[:15]]
+    audit_counts = {
+        "non_nfc_count": non_nfc_count,
+        "backward_jump_count": backward_jump_count,
+        "sibling_backward_count": sibling_backward_count,
+        "child_before_parent_count": child_before_parent_count,
+        "malformed_title_count": malformed_title_count,
+        "large_gap_count": large_gap_count,
+        "max_uncovered_gap": max_uncovered_gap,
+        "collapsed_parent_count": collapsed_parent_count,
+        "nonzero_zoom_count": nonzero_zoom_count,
+    }
+
+    # Status classification: broken > degraded > flat > healthy
     trivial_titles = {"cover", "untitled", "document", "page 1", "bìa", "trang bìa"}
     is_trivial_single = count == 1 and (
         str(raw_toc_full[0][1]).strip().lower() in trivial_titles
@@ -441,15 +751,27 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
     has_severe_flag = bool(
         flags_set & {"dead_dest", "nul_or_control_title", "literal_escape_title", "abnormal_fixed_y"}
     ) or (scanner_bullet_hits / count >= 0.50)
+    has_degraded_flag = bool(
+        flags_set
+        & {
+            "non_nfc_title",
+            "non_monotonic_outline",
+            "malformed_or_fragment_title",
+            "large_uncovered_gap",
+        }
+    ) or (0 < scanner_bullet_hits and (scanner_bullet_hits / count) < 0.50)
 
     if (
-        invalid_pages > 0
+        count < 2
+        or invalid_pages > 0
         or has_severe_flag
         or is_trivial_single
         or (count >= 3 and len(unique_pages) <= 1)
         or (count >= 2 and len(unique_pages) <= 1 and page_count >= 5)
     ):
         status = "broken"
+    elif has_degraded_flag:
+        status = "degraded"
     elif max_depth <= 1 and count >= 4:
         status = "flat"
     elif count >= 2:
@@ -457,13 +779,126 @@ def audit_existing_toc(doc: pymupdf.Document) -> dict[str, Any]:
     else:
         status = "broken"
 
-    return {
+    level_counts = {str(k): int(level_counter[k]) for k in sorted(level_counter.keys())}
+
+    summary = {
         "status": status,
         "quality_flags": quality_flags,
+        "ux_flags": ux_flags,
+        "audit_counts": audit_counts,
         "count": count,
         "max_depth": max_depth,
         "invalid_page_count": invalid_pages,
         "sample": sample,
+    }
+    report = {
+        "status": status,
+        "count": count,
+        "max_depth": max_depth,
+        "page_count": page_count,
+        "page_mode": eff_page_mode,
+        "quality_flags": quality_flags,
+        "ux_flags": ux_flags,
+        "audit_counts": dict(audit_counts),
+        "level_counts": level_counts,
+        "invalid_page_entries": invalid_page_entries,
+        "non_nfc_entries": non_nfc_entries,
+        "backward_jumps": backward_jumps,
+        "malformed_entries": malformed_entries,
+        "uncovered_gaps": uncovered_gaps,
+        "top_gaps": top_gaps,
+    }
+    return {"summary": summary, "report": report, "raw_toc_full": raw_toc_full}
+
+
+def audit_existing_toc(doc: pymupdf.Document, *, page_mode: str | None = None) -> dict[str, Any]:
+    """Deeply audit 100% of pre-existing outline nodes into empty | healthy | degraded | flat | broken
+    with quality_flags, separated ux_flags, and quantitative audit_counts (FR-001..FR-003).
+    """
+    return _analyze_existing_toc(doc, page_mode=page_mode)["summary"]
+
+
+def inspect_existing_toc(
+    doc: pymupdf.Document,
+    *,
+    source_pdf: Path,
+    source_sha256: str,
+) -> dict[str, Any]:
+    """Export 100% of existing outline nodes as a schema-valid BookmarkOutlineDocument
+    alongside a complete ExistingTocInspectionReport (FR-005).
+    """
+    analyzed = _analyze_existing_toc(doc)
+    report = analyzed["report"]
+    raw_toc_full = analyzed["raw_toc_full"]
+    count = len(raw_toc_full)
+    page_count = doc.page_count
+
+    outline_document: dict[str, Any] | None = None
+    if count >= 1:
+        norm_levels = normalize_levels_stack([max(1, min(10, int(item[0]))) for item in raw_toc_full])
+        invalid_by_idx = {e["index"]: e for e in report["invalid_page_entries"]}
+        non_nfc_indices = {e["index"] for e in report["non_nfc_entries"]}
+        malformed_by_idx = {e["index"]: e["reasons"] for e in report["malformed_entries"]}
+        jumps_by_idx: dict[int, list[str]] = {}
+        for j in report["backward_jumps"]:
+            jumps_by_idx.setdefault(j["index"], []).append(str(j["kind"]))
+
+        entries: list[dict[str, Any]] = []
+        for idx, (item, norm_lvl) in enumerate(zip(raw_toc_full, norm_levels)):
+            raw_title = str(item[1])
+            raw_pg = int(item[2])
+            cleaned = clean_title(raw_title)
+            node_warns: list[str] = []
+
+            if not cleaned:
+                cleaned = f"Mục {idx + 1}"
+                node_warns.append("Tiêu đề gốc rỗng sau khi làm sạch ký tự điều khiển.")
+
+            if 1 <= raw_pg <= page_count:
+                clamped_pg = raw_pg
+            else:
+                clamped_pg = max(1, min(page_count, raw_pg))
+                node_warns.append(f"Đích trang gốc ngoài biên ({raw_pg}), đã kẹp về trang {clamped_pg}.")
+
+            if idx in non_nfc_indices:
+                node_warns.append("Tiêu đề gốc chưa chuẩn hóa Unicode NFC (đã chuyển sang NFC).")
+            if idx in malformed_by_idx:
+                node_warns.append(f"Tiêu đề cần rà soát ({', '.join(malformed_by_idx[idx])}).")
+            if idx in jumps_by_idx:
+                node_warns.append(f"Bước nhảy trang không đơn điệu ({', '.join(jumps_by_idx[idx])}).")
+            if idx in invalid_by_idx and not any("ngoài biên" in w for w in node_warns):
+                node_warns.append(f"Đích trang gốc không hợp lệ ({raw_pg}).")
+
+            entries.append(
+                {
+                    "level": int(norm_lvl),
+                    "title": cleaned,
+                    "page": int(clamped_pg),
+                    "printed_page": None,
+                    "anchor_verified": None,
+                    "warning": "; ".join(node_warns) if node_warns else None,
+                }
+            )
+
+        status = report["status"]
+        confidence = "high" if status == "healthy" else ("medium" if status in ("degraded", "flat") else "low")
+        outline_document = {
+            "schema_version": "1.0",
+            "source_pdf": str(source_pdf.resolve()),
+            "source_sha256": source_sha256,
+            "extraction_tier": "custom",
+            "chunked": False,
+            "confidence": confidence,
+            "one_shot_eligible": False,
+            "entries": entries,
+        }
+
+    return {
+        "status": "OK",
+        "source_pdf": str(source_pdf.resolve()),
+        "source_sha256": source_sha256,
+        "audit_report": report,
+        "outline_document": outline_document,
     }
 
 
@@ -1146,8 +1581,32 @@ def render_pages(
     mode: str = "single",
     dpi: int | None = None,
     crop: str | tuple[float, float, float, float] | None = None,
+    fmt: str = "auto",
+    jpeg_quality: int = 78,
+    grid_cols: int = 2,
+    grid_rows: int = 2,
 ) -> dict[str, Any]:
-    """Render target PDF pages as opaque RGB 2x2 grid contact sheets (96 DPI) or single PNGs (>=180 DPI)."""
+    """Render target PDF pages as opaque RGB dynamic grid contact sheets or single pages
+    with native PyMuPDF JPEG/PNG encoding (0 Pillow dependency) and total_bytes reporting (FR-007, FR-008).
+    """
+    if mode not in ("single", "grid"):
+        raise ValueError(f"Tham số --mode không hợp lệ ({mode!r}); cần 'single' hoặc 'grid'.")
+
+    norm_fmt = str(fmt if fmt is not None else "auto").strip().lower()
+    if norm_fmt == "jpg":
+        norm_fmt = "jpeg"
+    if norm_fmt not in ("auto", "jpeg", "png"):
+        raise ValueError(f"Tham số --format không hợp lệ ({fmt!r}); cần 'auto', 'jpeg', 'jpg' hoặc 'png'.")
+
+    if isinstance(jpeg_quality, bool) or not isinstance(jpeg_quality, int) or not (30 <= jpeg_quality <= 95):
+        raise ValueError(f"Tham số --jpeg-quality phải là số nguyên trong đoạn 30..95 (nhận được {jpeg_quality!r}).")
+    if isinstance(grid_cols, bool) or not isinstance(grid_cols, int) or not (1 <= grid_cols <= 4):
+        raise ValueError(f"Tham số --grid-cols phải là số nguyên trong đoạn 1..4 (nhận được {grid_cols!r}).")
+    if isinstance(grid_rows, bool) or not isinstance(grid_rows, int) or not (1 <= grid_rows <= 4):
+        raise ValueError(f"Tham số --grid-rows phải là số nguyên trong đoạn 1..4 (nhận được {grid_rows!r}).")
+    if dpi is not None and (isinstance(dpi, bool) or not isinstance(dpi, int) or not (36 <= dpi <= 600)):
+        raise ValueError(f"Tham số --dpi phải là số nguyên trong đoạn 36..600 (nhận được {dpi!r}).")
+
     target_pages = parse_page_spec(pages_spec, doc.page_count)
     crop_box: tuple[float, float, float, float] | None = None
     if isinstance(crop, str):
@@ -1155,11 +1614,23 @@ def render_pages(
     elif crop is not None:
         crop_box = parse_crop_spec(",".join(str(v) for v in crop))
 
+    if norm_fmt == "auto":
+        resolved_fmt = "png" if (mode == "single" and len(target_pages) <= 6) else "jpeg"
+    else:
+        resolved_fmt = norm_fmt
+    ext = ".jpg" if resolved_fmt == "jpeg" else ".png"
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     resolved_dpi = dpi if dpi is not None else (96 if mode == "grid" else 180)
     files_out: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    def _encode_pixmap(pix: pymupdf.Pixmap) -> bytes:
+        if resolved_fmt == "jpeg":
+            return bytes(pix.tobytes("jpeg", jpg_quality=jpeg_quality))
+        return bytes(pix.tobytes("png"))
 
     if mode == "single":
         for pnum in target_pages:
@@ -1169,8 +1640,11 @@ def render_pages(
                 pix = page.get_pixmap(dpi=resolved_dpi, clip=clip_rect, alpha=False)
             else:
                 pix = page.get_pixmap(dpi=resolved_dpi, alpha=False)
-            img_file = out_path / f"page_{pnum:04d}.png"
-            pix.save(str(img_file))
+            raw_bytes = _encode_pixmap(pix)
+            img_file = out_path / f"page_{pnum:04d}{ext}"
+            img_file.write_bytes(raw_bytes)
+            nbytes = len(raw_bytes)
+            total_bytes += nbytes
             files_out.append(
                 {
                     "path": str(img_file),
@@ -1178,34 +1652,45 @@ def render_pages(
                     "dpi": resolved_dpi,
                     "width": pix.width,
                     "height": pix.height,
+                    "format": resolved_fmt,
+                    "bytes": nbytes,
                 }
             )
     else:
-        # 2x2 grid contact sheet using PyMuPDF vector composition (0 Pillow dependency)
-        for grid_idx in range(0, len(target_pages), 4):
-            batch = target_pages[grid_idx : grid_idx + 4]
+        # Dynamic grid_cols x grid_rows contact sheet via PyMuPDF vector composition (0 Pillow dependency)
+        batch_size = grid_cols * grid_rows
+        for grid_idx in range(0, len(target_pages), batch_size):
+            batch = target_pages[grid_idx : grid_idx + batch_size]
             ref_page = doc[batch[0] - 1]
             ref_rect = _compute_crop_rect(ref_page, crop_box) if crop_box is not None else ref_page.rect
             cell_w = ref_rect.width
             cell_h = ref_rect.height
             sheet_doc = pymupdf.open()
-            sheet_page = sheet_doc.new_page(width=cell_w * 2, height=cell_h * 2)
-            slots = [
-                pymupdf.Rect(0, 0, cell_w, cell_h),
-                pymupdf.Rect(cell_w, 0, cell_w * 2, cell_h),
-                pymupdf.Rect(0, cell_h, cell_w, cell_h * 2),
-                pymupdf.Rect(cell_w, cell_h, cell_w * 2, cell_h * 2),
-            ]
-            for slot_rect, pnum in zip(slots, batch):
-                if crop_box is not None:
-                    p_clip = _compute_crop_rect(doc[pnum - 1], crop_box)
-                    sheet_page.show_pdf_page(slot_rect, doc, pnum - 1, clip=p_clip)
-                else:
-                    sheet_page.show_pdf_page(slot_rect, doc, pnum - 1)
-            pix = sheet_page.get_pixmap(dpi=resolved_dpi, alpha=False)
-            sheet_doc.close()
-            img_file = out_path / f"grid_{(grid_idx // 4) + 1:03d}_p{batch[0]:04d}-{batch[-1]:04d}.png"
-            pix.save(str(img_file))
+            try:
+                sheet_page = sheet_doc.new_page(width=cell_w * grid_cols, height=cell_h * grid_rows)
+                for slot_idx, pnum in enumerate(batch):
+                    row = slot_idx // grid_cols
+                    col = slot_idx % grid_cols
+                    slot_rect = pymupdf.Rect(
+                        col * cell_w,
+                        row * cell_h,
+                        (col + 1) * cell_w,
+                        (row + 1) * cell_h,
+                    )
+                    if crop_box is not None:
+                        p_clip = _compute_crop_rect(doc[pnum - 1], crop_box)
+                        sheet_page.show_pdf_page(slot_rect, doc, pnum - 1, clip=p_clip)
+                    else:
+                        sheet_page.show_pdf_page(slot_rect, doc, pnum - 1)
+                pix = sheet_page.get_pixmap(dpi=resolved_dpi, alpha=False)
+            finally:
+                sheet_doc.close()
+            raw_bytes = _encode_pixmap(pix)
+            sheet_num = (grid_idx // batch_size) + 1
+            img_file = out_path / f"grid_{sheet_num:03d}_p{batch[0]:04d}-{batch[-1]:04d}{ext}"
+            img_file.write_bytes(raw_bytes)
+            nbytes = len(raw_bytes)
+            total_bytes += nbytes
             files_out.append(
                 {
                     "path": str(img_file),
@@ -1213,14 +1698,21 @@ def render_pages(
                     "dpi": resolved_dpi,
                     "width": pix.width,
                     "height": pix.height,
+                    "format": resolved_fmt,
+                    "bytes": nbytes,
                 }
             )
 
     return {
         "status": "OK",
         "mode": mode,
+        "format": resolved_fmt,
+        "jpeg_quality": jpeg_quality if resolved_fmt == "jpeg" else None,
+        "grid_cols": grid_cols if mode == "grid" else None,
+        "grid_rows": grid_rows if mode == "grid" else None,
         "dpi": resolved_dpi,
         "crop": list(crop_box) if crop_box is not None else None,
+        "total_bytes": total_bytes,
         "files": files_out,
     }
 
@@ -1783,7 +2275,19 @@ def build_probe_manifest(
     file_size_mb = round(source_pdf.stat().st_size / (1024 * 1024), 4)
     page_mode = get_page_mode(doc)
     signature_audit = audit_signatures(doc)
-    existing_toc = audit_existing_toc(doc)
+    existing_toc = audit_existing_toc(doc, page_mode=page_mode)
+    existing_toc_review_required = bool(
+        existing_toc["count"] > 0
+        and (
+            existing_toc["status"] in ("degraded", "flat")
+            or len(existing_toc.get("ux_flags", [])) > 0
+        )
+    )
+    existing_toc_action = (
+        "inspect_existing_toc_first"
+        if (existing_toc["count"] > 0 and existing_toc["status"] in ("healthy", "degraded", "flat"))
+        else "none"
+    )
     text_health = assess_text_layer_health(doc)
     page_labels = get_page_labels_safe(doc)
     page_sizes = summarize_page_sizes(doc)
@@ -1841,6 +2345,9 @@ def build_probe_manifest(
             "recommended_tier": recommended_tier,
             "visual_toc_check_required": False,
             "next_action": "follow_recommended_tier",
+            "existing_toc_review_required": existing_toc_review_required,
+            "existing_toc_action": existing_toc_action,
+            "full_visual_sweep_required": False,
             "one_shot_eligible": False,
             "recognition_chunk": recognition_chunk,
         }
@@ -1913,6 +2420,9 @@ def build_probe_manifest(
     visual_toc_check_required = bool(
         classification in ("scanned_image_only", "hybrid_fake_ocr")
     )
+    full_visual_sweep_required = bool(
+        classification in ("scanned_image_only", "hybrid_fake_ocr") and page_count > 300
+    )
     next_action = (
         "render_grid_check_visual_toc_before_ocr"
         if visual_toc_check_required
@@ -1948,5 +2458,8 @@ def build_probe_manifest(
         "recommended_tier": recommended_tier,
         "visual_toc_check_required": visual_toc_check_required,
         "next_action": next_action,
+        "existing_toc_review_required": existing_toc_review_required,
+        "existing_toc_action": existing_toc_action,
+        "full_visual_sweep_required": full_visual_sweep_required,
         "one_shot_eligible": one_shot_eligible,
     }

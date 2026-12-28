@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 
 def configure_utf8_stdio() -> None:
@@ -63,9 +63,10 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from _chunk_stitcher import stitch_chunks, verify_anchors
-from _pdf_probe import build_probe_manifest, render_pages
+from _chunk_stitcher import stitch_chunks, verify_anchors, verify_outline_entries
+from _pdf_probe import build_probe_manifest, inspect_existing_toc, render_pages
 from _pdf_writer import apply_outline_to_pdf, recalibrate_outline_pages
+from _toc_sanitizer import validate_outline_document
 
 # Standard CLI exit codes per contracts/cli-contract.md
 EXIT_OK = 0
@@ -177,19 +178,69 @@ def _dir_latest_mtime(dir_path: Path) -> float | None:
     return latest
 
 
+_MAX_SHA_SCAN_JSON_BYTES = 10 * 1024 * 1024  # 10 MB upper bound when scanning job_* JSON manifests
+
+
+def _job_dir_matches_source_sha(job_path: Path, source_sha256: str) -> bool:
+    """Return True iff job_path contains >= 1 JSON file with top-level 'source_sha256'
+    (at root or 1 level deep, <= 10 MB) AND every discovered source_sha256 equals source_sha256.
+
+    Protects 100% of concurrent <1h job_* directories belonging to other PDFs, mixed jobs,
+    or in-progress directories without a matching source_sha256 (FR-013).
+    """
+    target = str(source_sha256 or "").strip().lower()
+    if not target or not job_path.is_dir():
+        return False
+
+    candidates: list[Path] = []
+    try:
+        for entry in job_path.iterdir():
+            try:
+                if entry.is_file() and entry.suffix.lower() == ".json":
+                    candidates.append(entry)
+                elif entry.is_dir():
+                    for sub in entry.iterdir():
+                        try:
+                            if sub.is_file() and sub.suffix.lower() == ".json":
+                                candidates.append(sub)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    except OSError:
+        return False
+
+    found_shas: set[str] = set()
+    for jf in candidates:
+        try:
+            if jf.stat().st_size > _MAX_SHA_SCAN_JSON_BYTES:
+                continue
+            data = read_json_utf8(jf)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(data, dict):
+            raw_sha = data.get("source_sha256")
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                found_shas.add(raw_sha.strip().lower())
+
+    return bool(found_shas) and all(sha == target for sha in found_shas)
+
+
 def cleanup_session_temp_files(
     source_sha256: str,
     *,
     outline_path: Path | None = None,
+    job_dir: Path | None = None,
     keep_outline: bool = True,
     max_sessions: int = MAX_RETAINED_SESSIONS,
     max_age_seconds: int = SESSION_TTL_SECONDS,
     job_grace_seconds: int = CONCURRENT_JOB_GRACE_SECONDS,
     now: float | None = None,
 ) -> dict[str, int]:
-    """Remove rendered PNGs and temporary job files under <temp_root> after apply PASS,
+    """Remove rendered images and temporary job files under <temp_root> after apply PASS,
     preserve <temp_root>\\<sha256_8>\\outline.json for 1-turn follow-up edits (FR-020),
-    and enforce bounded TTL (<=14d) + LRU (<=20 sessions) + stale job_* (>1h) pruning (FR-007).
+    prune sibling <1h job_* dirs matching source_sha256 while protecting concurrent other-PDF
+    jobs (FR-013), and enforce bounded TTL (<=14d) + LRU (<=20 sessions) + stale job_* (>1h) pruning.
     """
     now_ts = time.time() if now is None else float(now)
     temp_root = get_temp_root().resolve()
@@ -199,9 +250,10 @@ def cleanup_session_temp_files(
     removed_dirs = 0
     pruned_session_dirs = 0
     pruned_stale_job_dirs = 0
-    current_top_job_dir: Path | None = None
+    pruned_same_source_job_dirs = 0
+    removed_job_dirs: set[Path] = set()
 
-    # Step (a): Clean intermediates inside active session dir & current job_* dir
+    # Step (a): Clean intermediates inside active session dir, outline job_* dir, and explicit --job-dir
     if sess_dir.is_dir():
         for item in list(sess_dir.iterdir()):
             try:
@@ -224,10 +276,26 @@ def cleanup_session_temp_files(
                 if len(rel.parts) >= 2:
                     top_job_dir = (temp_root / rel.parts[0]).resolve()
                     if top_job_dir != sess_dir and top_job_dir.name.startswith("job_"):
-                        current_top_job_dir = top_job_dir
+                        removed_job_dirs.add(top_job_dir)
                         if top_job_dir.is_dir():
                             shutil.rmtree(top_job_dir)
                             removed_dirs += 1
+        except OSError:
+            pass
+
+    if job_dir is not None:
+        try:
+            resolved_job = Path(job_dir).resolve()
+            if (
+                _is_within_dir(resolved_job, temp_root)
+                and resolved_job != temp_root
+                and resolved_job != sess_dir
+                and resolved_job not in removed_job_dirs
+            ):
+                removed_job_dirs.add(resolved_job)
+                if resolved_job.is_dir():
+                    shutil.rmtree(resolved_job)
+                    removed_dirs += 1
         except OSError:
             pass
 
@@ -267,13 +335,19 @@ def cleanup_session_temp_files(
                 except OSError:
                     pass
 
-        # Step (d): Prune abandoned sibling job_* dirs older than concurrent grace window (> 1h)
+        # Step (d): Prune sibling job_* dirs:
+        #   1) Immediately remove any sibling job_* dir (<1h or >=1h) whose manifests exclusively match source_sha256
+        #   2) Otherwise prune abandoned sibling job_* dirs older than concurrent grace window (> 1h)
         for item in list(temp_root.iterdir()):
             try:
                 if not item.is_dir() or not item.name.startswith("job_"):
                     continue
                 resolved = item.resolve()
-                if resolved == sess_dir or (current_top_job_dir is not None and resolved == current_top_job_dir):
+                if resolved == sess_dir or resolved in removed_job_dirs:
+                    continue
+                if _job_dir_matches_source_sha(item, source_sha256):
+                    shutil.rmtree(item)
+                    pruned_same_source_job_dirs += 1
                     continue
                 latest_mtime = _dir_latest_mtime(item)
                 if latest_mtime is None:
@@ -289,6 +363,7 @@ def cleanup_session_temp_files(
         "removed_dirs": removed_dirs,
         "pruned_session_dirs": pruned_session_dirs,
         "pruned_stale_job_dirs": pruned_stale_job_dirs,
+        "pruned_same_source_job_dirs": pruned_same_source_job_dirs,
     }
 
 
@@ -296,6 +371,53 @@ def emit_json(payload: dict[str, Any]) -> None:
     """Print pure UTF-8 JSON to stdout."""
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     sys.stdout.flush()
+
+
+def _parse_bounded_int(
+    raw: Any,
+    flag_name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    allow_none: bool = False,
+) -> int | None:
+    """Parse and validate a bounded integer CLI option, raising ValueError for structured Exit 2."""
+    if raw is None:
+        if allow_none:
+            return None
+        raise ValueError(f"Thiếu giá trị cho tham số {flag_name}.")
+    if isinstance(raw, bool):
+        raise ValueError(f"Tham số {flag_name} phải là số nguyên hợp lệ (nhận được boolean).")
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise ValueError(f"Tham số {flag_name} phải là số nguyên hợp lệ (nhận được {raw!r}).") from exc
+    if min_value is not None and value < min_value:
+        bound_msg = f"{min_value}..{max_value}" if max_value is not None else f">= {min_value}"
+        raise ValueError(f"Tham số {flag_name} phải nằm trong phạm vi {bound_msg} (nhận được {value}).")
+    if max_value is not None and value > max_value:
+        bound_msg = f"{min_value}..{max_value}" if min_value is not None else f"<= {max_value}"
+        raise ValueError(f"Tham số {flag_name} phải nằm trong phạm vi {bound_msg} (nhận được {value}).")
+    return value
+
+
+def _parse_enum_option(
+    raw: Any,
+    flag_name: str,
+    allowed: Sequence[str],
+    *,
+    aliases: dict[str, str] | None = None,
+) -> str:
+    """Parse and validate a case-insensitive enum CLI option, raising ValueError for structured Exit 2."""
+    norm = str(raw if raw is not None else "").strip().lower()
+    if aliases and norm in aliases:
+        norm = aliases[norm]
+    if norm not in allowed:
+        raise ValueError(
+            f"Tham số {flag_name} không hợp lệ ({raw!r}); các giá trị hợp lệ: {', '.join(allowed)}."
+        )
+    return norm
 
 
 def emit_error(
@@ -442,6 +564,9 @@ def _handle_probe(args: argparse.Namespace) -> int:
             "recommended_tier": manifest["recommended_tier"],
             "visual_toc_check_required": manifest["visual_toc_check_required"],
             "next_action": manifest["next_action"],
+            "existing_toc_review_required": manifest["existing_toc_review_required"],
+            "existing_toc_action": manifest["existing_toc_action"],
+            "full_visual_sweep_required": manifest["full_visual_sweep_required"],
             "one_shot_eligible": manifest["one_shot_eligible"],
             "page_count": manifest["page_count"],
             "signature_audit": manifest["signature_audit"],
@@ -450,6 +575,8 @@ def _handle_probe(args: argparse.Namespace) -> int:
                 "status": manifest["existing_toc"]["status"],
                 "count": manifest["existing_toc"]["count"],
                 "quality_flags": manifest["existing_toc"].get("quality_flags", []),
+                "ux_flags": manifest["existing_toc"].get("ux_flags", []),
+                "audit_counts": manifest["existing_toc"].get("audit_counts", {}),
             },
             "text_health": {
                 "classification": manifest["text_health"]["classification"],
@@ -457,6 +584,55 @@ def _handle_probe(args: argparse.Namespace) -> int:
             "chunk_plan_count": len(chunk_plan),
         }
     )
+    return EXIT_OK
+
+
+def _handle_inspect_toc(args: argparse.Namespace) -> int:
+    pdf_path = Path(args.pdf)
+    pw = resolve_password(args.password_env)
+    doc, enc_audit, err_code, err_msg = open_and_authenticate_pdf(pdf_path, pw)
+    if err_code is not None or doc is None:
+        code_name = "AUTH_OR_PERMISSION_BLOCKED" if err_code == EXIT_AUTH_OR_PERMISSION_BLOCKED else "INVALID_INPUT"
+        return emit_error(code_name, err_code or EXIT_INVALID_INPUT, err_msg, enc_audit)
+
+    try:
+        src_sha = sha256_file(pdf_path)
+        envelope = inspect_existing_toc(
+            doc,
+            source_pdf=pdf_path,
+            source_sha256=src_sha,
+        )
+    finally:
+        doc.close()
+
+    if args.export_outline:
+        if envelope["outline_document"] is None:
+            return emit_error(
+                "INVALID_INPUT",
+                EXIT_INVALID_INPUT,
+                "Tệp PDF không có mục lục sẵn có (0 bookmark) để xuất qua --export-outline.",
+                {"count": 0},
+            )
+        write_json_utf8(args.export_outline, envelope["outline_document"])
+
+    if args.out:
+        write_json_utf8(args.out, envelope)
+        ar = envelope["audit_report"]
+        emit_json(
+            {
+                "status": "OK",
+                "out_file": str(Path(args.out).resolve()),
+                "export_outline_file": str(Path(args.export_outline).resolve()) if args.export_outline else None,
+                "existing_toc_status": ar["status"],
+                "count": ar["count"],
+                "max_depth": ar["max_depth"],
+                "quality_flags": ar["quality_flags"],
+                "ux_flags": ar["ux_flags"],
+                "audit_counts": ar["audit_counts"],
+            }
+        )
+    else:
+        emit_json(envelope)
     return EXIT_OK
 
 
@@ -469,13 +645,28 @@ def _handle_render_pages(args: argparse.Namespace) -> int:
         return emit_error(code_name, err_code or EXIT_INVALID_INPUT, err_msg, enc_audit)
 
     try:
+        dpi_val = _parse_bounded_int(args.dpi, "--dpi", min_value=36, max_value=600, allow_none=True)
+        fmt_val = _parse_enum_option(
+            args.format,
+            "--format",
+            ("auto", "jpeg", "png"),
+            aliases={"jpg": "jpeg"},
+        )
+        quality_val = _parse_bounded_int(args.jpeg_quality, "--jpeg-quality", min_value=30, max_value=95)
+        cols_val = _parse_bounded_int(args.grid_cols, "--grid-cols", min_value=1, max_value=4)
+        rows_val = _parse_bounded_int(args.grid_rows, "--grid-rows", min_value=1, max_value=4)
+        assert quality_val is not None and cols_val is not None and rows_val is not None
         result = render_pages(
             doc,
             args.pages,
             args.out_dir,
             mode=args.mode,
-            dpi=args.dpi,
+            dpi=dpi_val,
             crop=args.crop,
+            fmt=fmt_val,
+            jpeg_quality=quality_val,
+            grid_cols=cols_val,
+            grid_rows=rows_val,
         )
     except ValueError as exc:
         return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, f"Tham số render-pages không hợp lệ: {exc}")
@@ -487,6 +678,15 @@ def _handle_render_pages(args: argparse.Namespace) -> int:
 
 
 def _handle_verify_anchors(args: argparse.Namespace) -> int:
+    has_anchors = bool(args.anchors)
+    has_outline = bool(args.outline)
+    if has_anchors == has_outline:
+        return emit_error(
+            "INVALID_INPUT",
+            EXIT_INVALID_INPUT,
+            "Lệnh verify-anchors yêu cầu truyền đúng một trong hai tham số --anchors hoặc --outline (không bỏ trống cả hai và không truyền đồng thời).",
+        )
+
     pdf_path = Path(args.pdf)
     pw = resolve_password(args.password_env)
     doc, enc_audit, err_code, err_msg = open_and_authenticate_pdf(pdf_path, pw)
@@ -495,23 +695,64 @@ def _handle_verify_anchors(args: argparse.Namespace) -> int:
         return emit_error(code_name, err_code or EXIT_INVALID_INPUT, err_msg, enc_audit)
 
     try:
-        anchors_data = read_json_utf8(args.anchors)
-        if not isinstance(anchors_data, list) or not anchors_data:
-            return emit_error(
-                "INVALID_INPUT",
-                EXIT_INVALID_INPUT,
-                "Tệp anchors.json phải là một mảng JSON không rỗng.",
+        window_val = _parse_bounded_int(args.window, "--window", min_value=1)
+        local_window_val = _parse_bounded_int(args.local_window, "--local-window", min_value=0)
+        assert window_val is not None and local_window_val is not None
+
+        if has_outline:
+            outline_doc = read_json_utf8(args.outline)
+            schema_errors = validate_outline_document(outline_doc, page_count=doc.page_count)
+            if schema_errors:
+                return emit_error(
+                    "INVALID_INPUT",
+                    EXIT_INVALID_INPUT,
+                    "Tệp outline.json không hợp lệ cho verify-anchors --outline.",
+                    {"errors": schema_errors},
+                )
+            report = verify_outline_entries(
+                doc,
+                outline_doc,
+                source_pdf=pdf_path,
+                local_window=local_window_val,
+                wide_window=window_val,
             )
-        calib = verify_anchors(
-            doc,
-            anchors_data,
-            source_pdf=pdf_path,
-            window=args.window,
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, f"Lỗi đọc tệp anchors.json: {exc}")
+        else:
+            anchors_data = read_json_utf8(args.anchors)
+            if not isinstance(anchors_data, list) or not anchors_data:
+                return emit_error(
+                    "INVALID_INPUT",
+                    EXIT_INVALID_INPUT,
+                    "Tệp anchors.json phải là một mảng JSON không rỗng.",
+                )
+            calib = verify_anchors(
+                doc,
+                anchors_data,
+                source_pdf=pdf_path,
+                window=window_val,
+            )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        return emit_error("INVALID_INPUT", EXIT_INVALID_INPUT, f"Tham số hoặc tệp verify-anchors không hợp lệ: {exc}")
     finally:
         doc.close()
+
+    if has_outline:
+        write_json_utf8(args.out, report)
+        emit_json(
+            {
+                "status": "OK",
+                "mode": "outline",
+                "out_file": str(Path(args.out).resolve()),
+                "entries_checked": report["entries_checked"],
+                "exact_count": report["exact_count"],
+                "shifted_count": report["shifted_count"],
+                "misplaced_count": report["misplaced_count"],
+                "unmatched_count": report["unmatched_count"],
+                "verified_rate": report["verified_rate"],
+                "locatable_rate": report["locatable_rate"],
+                "anomalies": report["anomalies"],
+            }
+        )
+        return EXIT_OK
 
     write_json_utf8(args.out, calib)
     emit_json(
@@ -654,6 +895,7 @@ def _handle_apply(args: argparse.Namespace) -> int:
             cleanup_session_temp_files(
                 src_sha,
                 outline_path=Path(args.outline),
+                job_dir=Path(args.job_dir) if args.job_dir else None,
                 keep_outline=True,
             )
         except OSError:
@@ -688,22 +930,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--max-candidates", type=int, default=400, help="Giới hạn ứng viên thân bài")
     p_probe.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
 
+    # 2.1b inspect-toc
+    p_inspect = sub.add_parser("inspect-toc", help="Kiểm toán sâu & xuất 100%% nút cây mục lục sẵn có")
+    p_inspect.add_argument("--pdf", required=True, help="Đường dẫn tệp PDF nguồn")
+    p_inspect.add_argument("--out", default=None, help="Đường dẫn tệp JSON báo cáo đầy đủ (InspectTocEnvelope)")
+    p_inspect.add_argument(
+        "--export-outline",
+        default=None,
+        help="Xuất riêng BookmarkOutlineDocument (100%% nút) sẵn sàng chỉnh sửa & apply",
+    )
+    p_inspect.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
+
     # 2.2 render-pages
     p_render = sub.add_parser("render-pages", help="Kết xuất ảnh trang mục tiêu cho AI Vision")
     p_render.add_argument("--pdf", required=True, help="Đường dẫn tệp PDF nguồn")
     p_render.add_argument("--pages", required=True, help="Danh sách trang/dải trang, ví dụ 1-12,240-250")
-    p_render.add_argument("--out-dir", required=True, help="Thư mục đầu ra cho ảnh PNG")
+    p_render.add_argument("--out-dir", required=True, help="Thư mục đầu ra cho ảnh kết xuất")
     p_render.add_argument("--mode", choices=["grid", "single"], default="single", help="Chế độ kết xuất")
-    p_render.add_argument("--dpi", type=int, default=None, help="Độ phân giải DPI (mặc định 96 cho grid, 180 cho single)")
+    p_render.add_argument("--dpi", default=None, help="Độ phân giải DPI 36..600 (mặc định 96 cho grid, 180 cho single)")
     p_render.add_argument("--crop", default=None, help="Khung cắt tỷ lệ chuẩn hóa left,top,width,height trong [0,1]")
+    p_render.add_argument(
+        "--format",
+        default="auto",
+        help="Định dạng ảnh đầu ra: auto (PNG cho <=6 trang đơn, JPEG cho lưới/>6 trang), jpeg/jpg, hoặc png",
+    )
+    p_render.add_argument("--jpeg-quality", default="78", help="Chất lượng nén JPEG thuần pymupdf 30..95 (mặc định 78)")
+    p_render.add_argument("--grid-cols", default="2", help="Số cột trên mỗi tờ lưới 1..4 (mặc định 2)")
+    p_render.add_argument("--grid-rows", default="2", help="Số hàng trên mỗi tờ lưới 1..4 (mặc định 2)")
     p_render.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
 
     # 2.3 verify-anchors
-    p_anchors = sub.add_parser("verify-anchors", help="Hiệu chuẩn độ lệch số trang đa điểm mốc")
+    p_anchors = sub.add_parser("verify-anchors", help="Hiệu chuẩn độ lệch số trang đa điểm mốc hoặc hậu kiểm 100%% cây outline")
     p_anchors.add_argument("--pdf", required=True, help="Đường dẫn tệp PDF nguồn")
-    p_anchors.add_argument("--anchors", required=True, help="Đường dẫn tệp JSON danh sách điểm mốc")
-    p_anchors.add_argument("--out", required=True, help="Đường dẫn tệp JSON đầu ra (calibration.json)")
-    p_anchors.add_argument("--window", type=int, default=25, help="Bán kính cửa sổ tìm kiếm trang mốc")
+    p_anchors.add_argument("--anchors", default=None, help="Đường dẫn tệp JSON danh sách điểm mốc (loại trừ tương hỗ với --outline)")
+    p_anchors.add_argument(
+        "--outline",
+        default=None,
+        help="Đường dẫn tệp BookmarkOutlineDocument để hậu kiểm tự động 100%% mục với thân bài (loại trừ tương hỗ với --anchors)",
+    )
+    p_anchors.add_argument("--out", required=True, help="Đường dẫn tệp JSON đầu ra (calibration.json hoặc verify_report.json)")
+    p_anchors.add_argument("--local-window", default="2", help="Bán kính cửa sổ trang lân cận (>= 0) phân loại shifted vs misplaced (mặc định 2)")
+    p_anchors.add_argument("--window", default="25", help="Bán kính cửa sổ tìm kiếm trang mốc (>= 1)")
     p_anchors.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
 
     # 2.4 stitch-chunks
@@ -741,6 +1008,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Dịch lại độ lệch trang theo phân đoạn trong 1 lượt từ printed_page (vd: '+2', 'arabic:+2,roman:-1', 'roman=@0,arabic=@4')",
     )
+    p_apply.add_argument(
+        "--job-dir",
+        default=None,
+        help="Thư mục tạm bổ sung dưới %%TEMP%%\\v-pdf-bookmark\\ của phiên hiện tại cần dọn sau PASS",
+    )
     p_apply.add_argument("--allow-signed", action="store_true", help="Cho phép xuất bản sao từ tệp có chữ ký số (đã được người dùng đồng ý)")
     p_apply.add_argument("--allow-unlock-copy", action="store_true", help="Cho phép xuất bản sao từ tệp khóa quyền chỉnh sửa")
     p_apply.add_argument("--password-env", default=None, help="Tên biến môi trường chứa mật khẩu PDF")
@@ -748,7 +1020,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-_VALUE_OPTS_ALLOWING_LEADING_DASH = frozenset({"--pages", "--crop", "--recalibrate-offset"})
+_VALUE_OPTS_ALLOWING_LEADING_DASH = frozenset(
+    {
+        "--pages",
+        "--crop",
+        "--recalibrate-offset",
+        "--collapse-level",
+        "--format",
+        "--jpeg-quality",
+        "--grid-cols",
+        "--grid-rows",
+        "--dpi",
+        "--local-window",
+        "--window",
+    }
+)
 _KNOWN_CLI_FLAGS = frozenset(
     {
         "-h",
@@ -764,13 +1050,20 @@ _KNOWN_CLI_FLAGS = frozenset(
         "--mode",
         "--dpi",
         "--crop",
+        "--format",
+        "--jpeg-quality",
+        "--grid-cols",
+        "--grid-rows",
         "--anchors",
         "--window",
+        "--local-window",
         "--chunks",
         "--source-pdf",
         "--max-depth",
         "--legal-budget",
         "--outline",
+        "--export-outline",
+        "--job-dir",
         "--if-exists",
         "--in-place",
         "--no-open-panel",
@@ -813,6 +1106,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "probe":
         return _handle_probe(args)
+    if args.command == "inspect-toc":
+        return _handle_inspect_toc(args)
     if args.command == "render-pages":
         return _handle_render_pages(args)
     if args.command == "verify-anchors":

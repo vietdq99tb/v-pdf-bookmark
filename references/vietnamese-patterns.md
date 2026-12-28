@@ -31,9 +31,11 @@ Thứ tự phân cấp chuẩn theo Luật Ban hành văn bản quy phạm pháp
 | **1** | `Phần I`, `Chương 1`, `CHƯƠNG I`, `Lời giới thiệu`, `Lời nói đầu`, `Mở đầu`, `Mục lục`, `Danh mục chữ viết tắt`, `Danh mục bảng`, `Danh mục hình`, `Kết luận`, `Phụ lục A` / `PHỤ LỤC 1..K`, `Tài liệu tham khảo` | `Part I`, `Chapter 1`, `Preface`, `Foreword`, `Introduction`, `Table of Contents`, `List of Abbreviations`, `List of Tables`, `List of Figures`, `Conclusion`, `Appendix A`, `References`, `Bibliography` |
 | **2** | `1.1 ...`, `I. ...`, `Mục 1`, `Bài 1`, `Chủ đề 1` | `1.1 ...`, `Section 1`, `Unit 1`, `Module 1` |
 | **3** | `1.1.1 ...`, `A. ...`, `1) ...`, `Tiểu mục 1` | `1.1.1 ...`, `Subsection 1.1` |
-| **4+** | `1.1.1.1 ...` (chỉ giữ khi người dùng yêu cầu `--max-depth >= 4`) | `1.1.1.1 ...` |
+| **4+** | `1.1.1.1 ...`, `Bảng/Tiểu mục cấp 4` trong phụ lục kỹ thuật & sách tra cứu nhiều tầng | `1.1.1.1 ...` |
 
-- Mặc định khi người dùng **không** nêu giới hạn: sách/giáo trình/báo cáo lấy tối đa **3 cấp** để cây điều hướng gọn gàng.
+- **Đồng bộ mặc định độ sâu CLI (`--max-depth None`) vs Tầng trích xuất**:
+  - Bộ ghi `vpdf_bookmark.py apply` mặc định `--max-depth None` (bảo toàn trọn vẹn mọi cấp bậc `1..10` có trong `outline.json`, chỉ cắt gọn khi chỉ định `--max-depth N` tường minh).
+  - Khi người dùng **không** nêu giới hạn: sách/giáo trình/báo cáo phổ thông lấy mặc định tối đa **3 cấp** để cây điều hướng gọn gàng; riêng đối với **tài liệu tra cứu, dược điển, tiêu chuẩn và phụ lục kỹ thuật có cấu trúc nhiều tầng rõ ràng** (vd. `Phụ lục` → `10.12` → `10.12.2` → `Bảng/Tiểu mục cấp 4`), chủ động mở rộng lên **Cấp `4+`** để giữ trọn cấu trúc tra cứu kỹ thuật.
 - **Quy tắc bổ sung Phần Đầu sách & Cuối sách Độc lập ngoài Bảng `MỤC LỤC` in (`SupplementaryOutlineRule`)**:
   - **Ứng viên Đầu sách (Front Matter)**: `Lời giới thiệu`, `Lời nói đầu`, `Mục lục`, `Danh mục chữ viết tắt`, `Danh mục bảng`, `Danh mục hình` (tiếng Anh: `Preface`, `Foreword`, `Table of Contents`, `List of Abbreviations`, `List of Tables`, `List of Figures`).
   - **Ứng viên Cuối sách (Back Matter)**: `Phụ lục` / `PHỤ LỤC 1..K`, `Tài liệu tham khảo` (tiếng Anh: `Appendix`, `References`, `Bibliography`).
@@ -75,3 +77,6 @@ Thứ tự phân cấp chuẩn theo Luật Ban hành văn bản quy phạm pháp
    - Tiêu đề lặp đầu/cuối trang (running header/footer) ở dải 12% trên/dưới trang, phát hiện qua cửa sổ trượt 10–14 trang (bắt được cả tiêu đề lặp theo từng chương lẫn chẵn/lẻ).
    - Văn bản watermark xoay nghiêng (`abs(span["dir"][1]) > 0.05`).
    - Dòng chú thích bắt đầu bằng: `Hình `, `Bảng `, `Sơ đồ `, `Biểu đồ `, `Ảnh `, `Figure `, `Fig. `, `Table `, `Chart `, `Box `.
+3. **Thứ tự đọc vật lý trên trang dùng chung & Đối chiếu chéo Mục lục tra cứu dài (`500+` mục)**:
+   - **Thứ tự đọc vật lý tuyệt đối từ trên xuống trên trang dùng chung**: Khi nhiều chuyên luận hoặc một chuyên luận chính kèm các tên đồng nghĩa cùng nằm trên một trang vật lý, **BẮT BUỘC giữ đúng thứ tự đọc vật lý từ trên xuống của bản in gốc** — tiêu đề chuyên luận chính luôn đứng trước các tên đồng nghĩa, chuyên luận in ở nửa trên trang luôn đứng trước chuyên luận in ở nửa dưới trang. **CẤM tuyệt đối** sắp xếp lại các mục dùng chung một trang theo bảng chữ cái A–Z.
+   - **Đối chiếu chéo số lượng mục theo nhóm vần và nhóm dạng bào chế**: Với bảng Mục lục tra cứu dài (`500+` mục như Dược điển, Từ điển chuyên ngành), sau khi phiên âm hoặc ghép bản nháp cột (`--mode toc`), bắt buộc đối chiếu chéo số lượng mục theo từng nhóm chữ cái đầu (vần A–Z) và từng nhóm dạng bào chế (`Viên nén`, `Thuốc tiêm`, `Cồn thuốc`, `Cao lỏng`...) để chặn 100% lỗi bỏ sót mục và mục ảo không có trong bản in.

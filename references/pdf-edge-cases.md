@@ -12,6 +12,15 @@ Sổ tay xử lý các tình huống biên khó trong thực tế tài liệu PD
 | **Trang phụ bản / thiếu trang scan giữa sách** | Đầu sách `offset = +12`, từ Chương 5 trở đi đột ngột nhảy thành `+16`. | Phân bố `>= 3` mốc đầu–giữa–cuối (thêm mốc theo chặng trên sách dài). Nếu độ lệch đổi giữa chừng, chia thành nhiều `OffsetSegment` (`piecewise_reset`) và gắn `warning` nếu lệch bất thường để hạ xuống cổng Preview. |
 | **Sách scan 2 trang/khổ (2-up spread)** | Hai trang in liên tiếp (ví dụ `14` & `15`) nằm trên cùng 1 trang vật lý. | `verify-anchors` kiểm tra độ dốc `d(physical) / d(printed) ~= 0.5`, trả `mode: "spread_2up", scale: 0.5` và công thức ánh xạ tuyến tính theo nửa trang. |
 | **Hồ sơ ghép nhiều văn bản (Reset về trang 1)** | Một file PDF 150 trang ghép 3 báo cáo/phụ lục, mỗi phần đánh số lại từ `1`. | `probe --pages` phát hiện `detected_page_resets`; `stitch-chunks` nâng ranh giới tài liệu mới lên **Level 1** và áp dụng hiệu chuẩn từng đoạn (`piecewise_reset`), sau đó ghi **1 lần duy nhất** lên PDF gốc nguyên vẹn (tuyệt đối không cắt vật lý PDF). |
+| **Lệch trang cục bộ `±1` của nhà xuất bản trên sách tra cứu dày (`> 300` trang)** | Dù 3–18 điểm mốc đầu–giữa–cuối khớp `100%`, bản in Mục lục của nhà xuất bản vẫn chứa hàng chục cụm chuyên luận lệch cục bộ `+1`/`-1` trang hoặc lỗi in đảo chữ số lệch hàng chục trang (vd. Dược điển / Từ điển). | **PDF ảnh quét `> 300` trang (`full_visual_sweep_required == true`)**: tắt 1-shot 3 điểm mốc và **bắt buộc quét lưới trực quan kiểm chứng 100% thân bài** bằng lưới JPEG gọn (`--mode grid --grid-cols 3 --grid-rows 2 --format jpeg --jpeg-quality 65 --dpi 75..90`, chia từng lô 15–20 tờ giữ tổng dung lượng ảnh phiên `<= 25 MB`). **PDF có lớp chữ**: chạy hậu kiểm tự động toàn cây `verify-anchors --pdf <pdf> --outline <outline.json> --local-window 2 --out <verify.json>` để phát hiện `100%` mục `shifted` (`±1`/`±2`), `misplaced` (lỗi in đảo chữ số) và `unmatched` mà không tự sửa tiêu đề gốc. |
+
+### Ngân sách Dung lượng Ảnh Thị giác Phiên (`<= 25 MB` vs trần `64 MB` HTTP 413)
+
+- Luôn giữ tổng `total_bytes` ảnh nạp vào ngữ cảnh một phiên hội thoại **`<= 25 MB`** (an toàn sâu dưới trần gói tin `64 MB` gây lỗi `HTTP 413 Request Entity Too Large`).
+- Mặc định `render-pages --format auto` giữ `.png` không suy hao cho lô nhỏ `<= 6` trang đơn và tự động chuyển sang `.jpg` thuần `pymupdf` (giảm `5x–15x` dung lượng, 0 phụ thuộc Pillow) cho mọi tờ lưới và lô `> 6` trang.
+- Khuyến nghị cấu hình lưới theo mục đích:
+  - **Quét kiểm chứng 100% thân bài sách lớn (`> 300` trang)**: `--mode grid --grid-cols 3 --grid-rows 2 --format jpeg --jpeg-quality 65 --dpi 80` (~`12–18 MB` cho 600 trang thân bài).
+  - **Đọc Mục lục nhiều cột chữ nhỏ**: `--mode grid --grid-cols 2 --grid-rows 1 --format jpeg --jpeg-quality 82 --dpi 180` (2 trang cao cạnh nhau, giữ sắc nét dấu chồng tiếng Việt).
 
 ---
 

@@ -1149,3 +1149,472 @@ class TestV110OcrChunkWorkerUpgrades:
         assert list(cache_dir.glob("*.partial.json")) == []
         assert out_file.is_file()
 
+
+class TestV120OptInColumnarTocOcrDraft:
+    """T011 (US2 / FR-010, SC-004)."""
+
+    def test_ocr_worker_mode_toc_two_column_clustering_wrap_stitch_year_guard_and_cache(
+        self, tmp_path: Path
+    ) -> None:
+        import ocr_chunk_worker
+
+        # Build a 2-page synthetic scanned ToC PDF (A4 portrait, at 180 DPI -> ~1488 x 2105 px)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 120, 168), False)
+        pix.set_rect(pix.irect, (255, 255, 255))
+        white_png = pix.tobytes("png")
+        toc_pdf = tmp_path / "scanned_2col_toc.pdf"
+        doc = pymupdf.open()
+        for _ in range(2):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=white_png, keep_proportion=False)
+        doc.save(str(toc_pdf))
+        doc.close()
+
+        calls = {"full": 0, "full_180": 0}
+
+        def mock_box_ocr(img_bytes: bytes, band: str, page_num: int):
+            # Returns [(text, x0, y0, x1, y1, confidence)]
+            if band == "full":
+                calls["full"] += 1
+                if page_num == 1:
+                    # 2-column ToC page: left column x in [80..680], right column x in [790..1390]
+                    # Deliberately returned out-of-order (interleaved left/right) to test sorting & clustering!
+                    return [
+                        ("MỤC LỤC", 540.0, 60.0, 940.0, 96.0, 0.98),
+                        ("Cam thảo", 790.0, 160.0, 1080.0, 186.0, 0.95),
+                        ("110", 1340.0, 160.0, 1390.0, 186.0, 0.97),
+                        ("Acid ascorbic ..... 12", 80.0, 160.0, 670.0, 186.0, 0.96),
+                        # Wrapped 2-line entry in left column containing year range 2020 - 2025!
+                        ("Chiến lược dược liệu giai đoạn 2020 - 2025", 80.0, 210.0, 650.0, 236.0, 0.93),
+                        ("tại Việt Nam ..... 45", 80.0, 240.0, 670.0, 266.0, 0.94),
+                        ("Diazepam ..... 142", 790.0, 220.0, 1390.0, 246.0, 0.96),
+                        # Split title + page box in left column
+                        ("Bạch chỉ (rễ)", 80.0, 310.0, 420.0, 336.0, 0.95),
+                        ("68", 635.0, 310.0, 675.0, 336.0, 0.98),
+                        # Standalone year-range line with no trailing page (far below prev) -> MUST guard 2025!
+                        ("Phụ lục tổng hợp 2020 - 2025", 80.0, 410.0, 610.0, 436.0, 0.92),
+                        ("Ethanol ..... 185", 790.0, 280.0, 1390.0, 306.0, 0.95),
+                    ]
+                # Page 2 upside-down low confidence -> triggers 180 retry
+                return [("upside down noise", 100.0, 100.0, 500.0, 130.0, 0.35)]
+            if band == "full_180":
+                calls["full_180"] += 1
+                return [
+                    ("Phụ lục 1: Định lượng ..... 210", 80.0, 160.0, 1200.0, 190.0, 0.94),
+                    ("Phụ lục 2: Phổ hồng ngoại ..... 240", 80.0, 220.0, 1200.0, 250.0, 0.95),
+                ]
+            return []
+
+        cache_dir = tmp_path / "toc_ocr_cache"
+        out_draft = tmp_path / "toc_draft.json"
+        draft = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=toc_pdf,
+            pages_spec="1-2",
+            out_path=out_draft,
+            dpi=180,
+            ocr_lang="latin",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+
+        assert draft["schema_version"] == "1.0"
+        assert draft["mode"] == "toc"
+        assert draft["start_page"] == 1
+        assert draft["end_page"] == 2
+        assert draft["ocr_lang"] == "latin"
+        assert draft["dpi"] == 180
+        assert len(draft["source_sha256"]) == 64
+        assert draft["rotated_180_pages"] == [2]
+        assert draft["page_column_counts"] == {"1": 2, "2": 1}
+        assert draft["line_count"] == len(draft["toc_draft_lines"])
+        assert out_draft.is_file()
+
+        p1_lines = [ln for ln in draft["toc_draft_lines"] if ln["source_page"] == 1]
+        # Left column (column == 0) MUST come completely BEFORE right column (column == 1)
+        col_seq = [ln["column"] for ln in p1_lines]
+        assert col_seq == sorted(col_seq)
+        assert 0 in col_seq and 1 in col_seq
+
+        left_lines = [ln for ln in p1_lines if ln["column"] == 0]
+        right_lines = [ln for ln in p1_lines if ln["column"] == 1]
+        assert [(ln["title"], ln["printed_page"]) for ln in left_lines] == [
+            ("Acid ascorbic", "12"),
+            ("Chiến lược dược liệu giai đoạn 2020 - 2025 tại Việt Nam", "45"),
+            ("Bạch chỉ (rễ)", "68"),
+            ("Phụ lục tổng hợp 2020 - 2025", None),
+        ]
+        assert [(ln["title"], ln["printed_page"]) for ln in right_lines] == [
+            ("Cam thảo", "110"),
+            ("Diazepam", "142"),
+            ("Ethanol", "185"),
+        ]
+
+        p2_lines = [ln for ln in draft["toc_draft_lines"] if ln["source_page"] == 2]
+        assert [(ln["title"], ln["printed_page"]) for ln in p2_lines] == [
+            ("Phụ lục 1: Định lượng", "210"),
+            ("Phụ lục 2: Phổ hồng ngoại", "240"),
+        ]
+
+        # Second invocation hits %LOCALAPPDATA% cache with 0 new OCR calls
+        calls_before = dict(calls)
+        draft2 = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=toc_pdf,
+            pages_spec="1-2",
+            out_path=tmp_path / "toc_draft_cached.json",
+            dpi=180,
+            ocr_lang="latin",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert calls == calls_before
+        assert draft2["toc_draft_lines"] == draft["toc_draft_lines"]
+
+    def test_ocr_worker_cli_mode_defaults_invalid_mode_exit_2_and_toc_stdout_summary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import ocr_chunk_worker
+
+        parser = ocr_chunk_worker.build_parser()
+        default_args = parser.parse_args(["--pdf", "dummy.pdf", "--pages", "1-10", "--out", "out.json"])
+        assert default_args.mode == "headings"
+        assert default_args.dpi is None
+
+        # Invalid --mode emits structured INVALID_INPUT JSON (Exit 2)
+        rc_bad = ocr_chunk_worker.main(
+            ["--pdf", "dummy.pdf", "--pages", "1-2", "--mode", "invalid_mode", "--out", str(tmp_path / "bad.json")]
+        )
+        assert rc_bad == 2
+        bad_payload = json.loads(capsys.readouterr().out)
+        assert bad_payload["status"] == "ERROR"
+        assert bad_payload["error_code"] == "INVALID_INPUT"
+        assert bad_payload["exit_code"] == 2
+
+        # --mode toc CLI resolves dpi=180 and emits structured stdout summary
+        dummy_pdf = tmp_path / "dummy_toc_cli.pdf"
+        d = pymupdf.open()
+        d.new_page(width=595, height=842)
+        d.save(str(dummy_pdf))
+        d.close()
+
+        captured_dpi: list[int] = []
+
+        def fake_run_toc(**kwargs):
+            captured_dpi.append(kwargs["dpi"])
+            out_f = Path(kwargs["out_path"])
+            payload = {
+                "schema_version": "1.0",
+                "source_pdf": str(dummy_pdf.resolve()),
+                "source_sha256": "a" * 64,
+                "mode": "toc",
+                "start_page": 1,
+                "end_page": 1,
+                "ocr_lang": kwargs["ocr_lang"],
+                "dpi": kwargs["dpi"],
+                "rotated_180_pages": [],
+                "page_column_counts": {"1": 2},
+                "toc_draft_lines": [
+                    {
+                        "source_page": 1,
+                        "column": 0,
+                        "y0": 100.0,
+                        "title": "Acid ascorbic",
+                        "printed_page": "12",
+                        "raw_line": "Acid ascorbic 12",
+                        "confidence": 0.96,
+                    }
+                ],
+                "line_count": 1,
+            }
+            out_f.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            return payload
+
+        monkeypatch.setattr(ocr_chunk_worker, "run_ocr_toc_draft", fake_run_toc)
+        out_toc_cli = tmp_path / "cli_toc_draft.json"
+        rc_ok = ocr_chunk_worker.main(
+            ["--pdf", str(dummy_pdf), "--pages", "1", "--mode", "toc", "--out", str(out_toc_cli)]
+        )
+        assert rc_ok == 0
+        assert captured_dpi == [180]
+        ok_summary = json.loads(capsys.readouterr().out)
+        assert ok_summary["status"] == "OK"
+        assert ok_summary["mode"] == "toc"
+        assert ok_summary["dpi"] == 180
+        assert ok_summary["line_count"] == 1
+        assert ok_summary["page_column_counts"] == {"1": 2}
+        assert ok_summary["rotated_180_pages"] == []
+
+
+class TestV120FullTreeOutlineVerification:
+    """T018 (US3 / FR-012, SC-004)."""
+
+    def test_verify_anchors_outline_detects_local_shifts_misplaced_anti_self_exclusion_and_zero_mutation(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "digital_50p_fulltree_verify.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 51):
+            pg = doc.new_page(width=595, height=842)
+            for row in range(4):
+                _insert_vn_text(
+                    pg,
+                    (72, 340 + row * 22),
+                    f"Đoạn văn thân bài chuẩn 11pt trên trang {p} dòng {row + 1} trình bày thông số dược học.",
+                    fontsize=11,
+                )
+
+        # Page 2: Leaderless ToC listing 5 distant monographs (MUST be excluded as ToC page!)
+        p2 = doc[1]
+        _insert_vn_text(p2, (72, 90), "Chuyên luận 1: Acid benzoic  5", fontsize=11)
+        _insert_vn_text(p2, (72, 115), "Chuyên luận 5: Bạch chỉ  10", fontsize=11)
+        _insert_vn_text(p2, (72, 140), "Chuyên luận 15: Cam thảo  22", fontsize=11)
+        _insert_vn_text(p2, (72, 165), "Chuyên luận 20: Diệp hạ châu  30", fontsize=11)
+        _insert_vn_text(p2, (72, 190), "Chuyên luận 28: Ngưu tất  45", fontsize=11)
+
+        # Build 32 entries across pages 5..48:
+        # - Exact entries including 3 subsections sharing body page 12 (anti-self-exclusion guard!)
+        # - 3 localized ±1 shifted clusters (total 5 shifted entries)
+        # - 1 misplaced digit-swap entry (expected p.18, actual p.38 -> drift +20)
+        # - 1 unmatched phantom entry
+        actual_placements: list[tuple[int, str, int, int]] = [
+            # (level, title, expected_page, actual_page; actual_page == 0 means absent/unmatched)
+            (1, "Chuyên luận 1: Acid benzoic", 5, 5),
+            (1, "Chuyên luận 2: Acid citric", 6, 6),
+            (1, "Chuyên luận 3: Acid folic", 7, 7),
+            (1, "Chuyên luận 4: Atropin sulfat", 8, 8),
+            (1, "Chuyên luận 5: Bạch chỉ", 10, 10),
+            (1, "Chuyên luận 6: Bạch truật", 11, 11),
+            # Multi-heading body page 12: 3 subsections on the SAME page!
+            (2, "3.1 Khái niệm cơ bản về dược liệu", 12, 12),
+            (2, "3.2 Kiến trúc quy trình định lượng", 12, 12),
+            (2, "3.3 Ứng dụng kiểm nghiệm sắc ký", 12, 12),
+            (1, "Chuyên luận 7: Bạc hà", 13, 13),
+            (1, "Chuyên luận 8: Bình vôi", 14, 14),
+            # Shifted cluster 1 (+1 page): expected 15, 16 -> actual 16, 17
+            (1, "Chuyên luận 9: Cát cánh", 15, 16),
+            (1, "Chuyên luận 10: Cẩu tích", 16, 17),
+            # Misplaced digit-swap (+20 pages): expected 18 -> actual 38
+            (1, "Chuyên luận 11: Kim tiền thảo đặc hiệu", 18, 38),
+            (1, "Chuyên luận 12: Cốt toái bổ", 19, 19),
+            (1, "Chuyên luận 13: Cúc hoa vàng", 20, 20),
+            (1, "Chuyên luận 14: Đan sâm", 21, 21),
+            (1, "Chuyên luận 15: Cam thảo", 22, 22),
+            # Shifted cluster 2 (-1 page): expected 24, 25 -> actual 23, 24
+            (1, "Chuyên luận 16: Đương quy", 24, 23),
+            (1, "Chuyên luận 17: Hà thủ ô đỏ", 25, 24),
+            (1, "Chuyên luận 18: Hoài sơn", 27, 27),
+            (1, "Chuyên luận 19: Hoàng cầm", 28, 28),
+            (1, "Chuyên luận 20: Diệp hạ châu", 30, 30),
+            # Shifted cluster 3 (+1 page): expected 32 -> actual 33
+            (1, "Chuyên luận 21: Ích mẫu", 32, 33),
+            (1, "Chuyên luận 22: Ké đầu ngựa", 35, 35),
+            (1, "Chuyên luận 23: Liên kiều", 36, 36),
+            (1, "Chuyên luận 24: Mạch môn", 40, 40),
+            (1, "Chuyên luận 25: Mẫu đơn bì", 41, 41),
+            (1, "Chuyên luận 26: Mộc hương", 42, 42),
+            (1, "Chuyên luận 27: Nga truật", 43, 43),
+            (1, "Chuyên luận 28: Ngưu tất", 45, 45),
+            # Unmatched phantom entry
+            (1, "Chuyên luận 29: Dược chất không tồn tại XYZ999", 48, 0),
+        ]
+        assert len(actual_placements) == 32
+
+        # Place headings on their actual pages (stacking Y vertically for shared pages)
+        page_y: dict[int, float] = {}
+        for _lvl, title, _exp_p, act_p in actual_placements:
+            if act_p <= 0:
+                continue
+            y = page_y.get(act_p, 95.0)
+            _insert_vn_text(doc[act_p - 1], (72, y), title, fontsize=15, bold=True)
+            page_y[act_p] = y + 36.0
+
+        doc.save(str(pdf_path))
+        doc.close()
+
+        outline_path = tmp_path / "outline_32.json"
+        outline_payload = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_path),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "medium",
+            "entries": [
+                {
+                    "level": lvl,
+                    "title": title,
+                    "page": exp_p,
+                    "printed_page": str(exp_p),
+                    "anchor_verified": None,
+                    "warning": None,
+                }
+                for lvl, title, exp_p, _act_p in actual_placements
+            ],
+        }
+        outline_path.write_text(json.dumps(outline_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        outline_bytes_before = outline_path.read_bytes()
+
+        verify_out = tmp_path / "fulltree_verify.json"
+        proc = _run_cli(
+            "verify-anchors",
+            "--pdf",
+            str(pdf_path),
+            "--outline",
+            str(outline_path),
+            "--local-window",
+            "2",
+            "--out",
+            str(verify_out),
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+
+        # Zero mutation of outline.json on disk!
+        assert outline_path.read_bytes() == outline_bytes_before
+
+        stdout_sum = json.loads(proc.stdout)
+        assert stdout_sum["status"] == "OK"
+        assert stdout_sum["mode"] == "outline"
+        assert stdout_sum["entries_checked"] == 32
+        assert stdout_sum["exact_count"] == 25
+        assert stdout_sum["shifted_count"] == 5
+        assert stdout_sum["misplaced_count"] == 1
+        assert stdout_sum["unmatched_count"] == 1
+        assert abs(stdout_sum["verified_rate"] - round(25 / 32, 4)) < 1e-6
+        assert abs(stdout_sum["locatable_rate"] - round(31 / 32, 4)) < 1e-6
+
+        report = json.loads(verify_out.read_text(encoding="utf-8"))
+        assert report["mode"] == "outline"
+        assert report["local_window"] == 2
+        assert len(report["entry_results"]) == 32
+        assert len(report["anomalies"]) == 7  # 5 shifted + 1 misplaced + 1 unmatched
+
+        # Verify every single entry keeps verbatim title and exact expected classification
+        for idx, ((lvl, title, exp_p, act_p), res) in enumerate(zip(actual_placements, report["entry_results"])):
+            assert res["index"] == idx
+            assert res["level"] == lvl
+            assert res["title"] == title
+            assert res["expected_page"] == exp_p
+            assert res["printed_page"] == str(exp_p)
+            assert res["matched_page"] != 2  # Never self-matched leaderless ToC page 2!
+            if act_p == 0:
+                assert res["status"] == "unmatched"
+                assert res["matched_page"] is None
+                assert res["suggested_page"] is None
+                assert res["drift"] is None
+                assert res["warning"] is not None
+            elif act_p == exp_p:
+                assert res["status"] == "exact", f"Expected exact for {title}, got {res}"
+                assert res["matched_page"] == act_p
+                assert res["suggested_page"] is None
+                assert res["drift"] == 0
+                assert res["warning"] is None
+            elif abs(act_p - exp_p) <= 2:
+                assert res["status"] == "shifted", f"Expected shifted for {title}, got {res}"
+                assert res["matched_page"] == act_p
+                assert res["suggested_page"] == act_p
+                assert res["drift"] == act_p - exp_p
+                assert res["warning"] is not None
+            else:
+                assert res["status"] == "misplaced", f"Expected misplaced for {title}, got {res}"
+                assert res["matched_page"] == act_p
+                assert res["suggested_page"] == act_p
+                assert res["drift"] == act_p - exp_p
+                assert res["warning"] is not None
+
+    def test_verify_anchors_xor_local_window_and_invalid_outline_return_exit_2_json(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        anchors_p = tmp_path / "a.json"
+        anchors_p.write_text('[{"title": "Lời nói đầu", "printed_page": "ii"}]', encoding="utf-8")
+        valid_outl = tmp_path / "valid_o.json"
+        valid_outl.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [{"level": 1, "title": "Lời nói đầu", "page": 2}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        oob_outl = tmp_path / "oob_o.json"
+        oob_outl.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [{"level": 1, "title": "Vượt biên", "page": 999}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        cases = [
+            # Missing both --anchors and --outline
+            ["verify-anchors", "--pdf", str(pdf_front_toc_roman), "--out", str(tmp_path / "v1.json")],
+            # Both --anchors and --outline provided simultaneously
+            [
+                "verify-anchors",
+                "--pdf",
+                str(pdf_front_toc_roman),
+                "--anchors",
+                str(anchors_p),
+                "--outline",
+                str(valid_outl),
+                "--out",
+                str(tmp_path / "v2.json"),
+            ],
+            # Negative --local-window
+            [
+                "verify-anchors",
+                "--pdf",
+                str(pdf_front_toc_roman),
+                "--outline",
+                str(valid_outl),
+                "--local-window",
+                "-1",
+                "--out",
+                str(tmp_path / "v3.json"),
+            ],
+            # Non-integer --local-window
+            [
+                "verify-anchors",
+                "--pdf",
+                str(pdf_front_toc_roman),
+                "--outline",
+                str(valid_outl),
+                "--local-window",
+                "abc",
+                "--out",
+                str(tmp_path / "v4.json"),
+            ],
+            # Out-of-bounds page in outline.json
+            [
+                "verify-anchors",
+                "--pdf",
+                str(pdf_front_toc_roman),
+                "--outline",
+                str(oob_outl),
+                "--out",
+                str(tmp_path / "v5.json"),
+            ],
+        ]
+        for argv in cases:
+            proc = _run_cli(*argv)
+            assert proc.returncode == 2, f"Expected exit 2 for {argv}, got {proc.returncode}\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+            assert "Traceback" not in proc.stderr
+            payload = json.loads(proc.stdout)
+            assert payload["status"] == "ERROR"
+            assert payload["error_code"] == "INVALID_INPUT"
+            assert payload["exit_code"] == 2
+
+
+

@@ -561,3 +561,164 @@ class TestSkillMdContract:
         )
         assert len(actual_files) == 13
         assert actual_files == sorted(expected_13)
+
+    def test_v120_us1_skill_md_existing_toc_2layer_workflow_and_degraded_guard(self) -> None:
+        """T006 (US1 / FR-004, FR-006, SC-005): Verify SKILL.md codifies the 2-layer
+        'Kiểm toán & Cải tiến Bookmark có sẵn' workflow (inspect-toc + visual cross-check)
+        and blocks 1-shot on degraded existing outlines while preserving v1.0.x/v1.1.0 phrases.
+        """
+        raw = SKILL_MD.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in raw
+        text = raw.decode("utf-8")
+
+        for required in (
+            "inspect-toc",
+            "--export-outline",
+            "degraded",
+            "existing_toc_review_required",
+            "inspect_existing_toc_first",
+            "Kiểm toán & Cải tiến Bookmark có sẵn",
+            "uncovered_gaps",
+            "ux_flags",
+        ):
+            assert required in text, f"SKILL.md missing v1.2.0 US1 contract guidance: {required}"
+
+        # Confirm degraded is explicitly grouped with healthy/flat for 1-shot protection
+        assert '"healthy", "degraded", "flat"' in text or (
+            "healthy" in text and "degraded" in text and "flat" in text
+        )
+
+    def test_v120_us2_visual_budget_shared_page_reading_order_and_opt_in_toc_ocr_contracts(self) -> None:
+        """T012 (US2 / FR-009, FR-010, SC-005): Verify SKILL.md and references/vietnamese-patterns.md
+        codify <= 25 MB visual payload budget (avoiding > 64 MB HTTP 413), compact JPEG grids,
+        alphabetical/dosage-form count cross-check, strict physical top-to-bottom shared-page
+        reading order, and opt-in columnar ToC OCR (--mode toc).
+        """
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        patterns_text = VN_PATTERNS_MD.read_text(encoding="utf-8")
+
+        for req in (
+            "25 MB",
+            "64 MB",
+            "413",
+            "--format",
+            "--grid-cols",
+            "--grid-rows",
+            "--jpeg-quality",
+            "--mode toc",
+            "vần",
+            "dạng bào chế",
+            "thứ tự đọc vật lý",
+            "đồng nghĩa",
+        ):
+            assert req in skill_text, f"SKILL.md missing v1.2.0 US2 contract token: {req}"
+
+        for req in (
+            "thứ tự đọc vật lý",
+            "đồng nghĩa",
+            "bảng chữ cái",
+            "dạng bào chế",
+            "500+",
+        ):
+            assert req in patterns_text, f"references/vietnamese-patterns.md missing v1.2.0 US2 token: {req}"
+
+    def test_v120_us3_over_300p_visual_sweep_and_digital_outline_verification_contracts(self) -> None:
+        """T020 (US3 / FR-011, FR-012, SC-005): Verify SKILL.md and references/pdf-edge-cases.md
+        disable 3-anchor 1-shot on > 300-page scanned PDFs, mandate batched 100% body/monograph
+        compact-JPEG-grid sweep, and document verify-anchors --outline.
+        """
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        edge_text = (REPO_ROOT / "references" / "pdf-edge-cases.md").read_text(encoding="utf-8")
+
+        for req in (
+            "full_visual_sweep_required",
+            "300",
+            "100%",
+            "--outline",
+            "--local-window",
+            "±1",
+        ):
+            assert req in skill_text, f"SKILL.md missing v1.2.0 US3 contract token: {req}"
+
+        for req in (
+            "300",
+            "±1",
+            "100%",
+            "25 MB",
+            "64 MB",
+            "413",
+            "verify-anchors",
+            "--outline",
+        ):
+            assert req in edge_text, f"references/pdf-edge-cases.md missing v1.2.0 US3 token: {req}"
+
+    def test_v120_us4_temp_cleanup_level4_alignment_version_120_and_13_file_parity(
+        self, tmp_path: Path
+    ) -> None:
+        """T027 (US4 / FR-013, FR-014, FR-015, SC-005, SC-007): Verify single-$tmpJob/--job-dir
+        and same-source temp cleanup guidance, Level-4+ technical hierarchy alignment across
+        SKILL.md & references/vietnamese-patterns.md, pyproject.toml version 1.2.0, schema parity,
+        and 13-file -LiteralPath sync parity via scripts/install.ps1.
+        """
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        patterns_text = VN_PATTERNS_MD.read_text(encoding="utf-8")
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+        # 1. SKILL.md single-$tmpJob, --job-dir, same-source cleanup & Level-4+ alignment
+        for req in (
+            "--job-dir",
+            "source_sha256",
+            "--max-depth None",
+            "4+",
+            "$tmpJob",
+        ):
+            assert req in skill_text, f"SKILL.md missing v1.2.0 US4 token: {req}"
+
+        # 2. references/vietnamese-patterns.md Level-4+ technical hierarchy alignment
+        for req in ("--max-depth None", "4+", "phụ lục kỹ thuật"):
+            assert req in patterns_text.lower() or req in patterns_text, (
+                f"references/vietnamese-patterns.md missing v1.2.0 US4 Level-4+ guidance: {req}"
+            )
+
+        # 3. pyproject.toml version 1.2.0 & pymupdf sole core dependency
+        assert 'version = "1.2.0"' in pyproject_text
+        assert '"pymupdf>=1.24"' in pyproject_text
+        assert "pillow" not in pyproject_text.lower()
+
+        # 4. Byte-for-byte schema parity with specs/004-qa-tc02-v120-upgrades/contracts/outline-schema.json
+        ref_schema = (REPO_ROOT / "references" / "outline-schema.json").read_bytes()
+        v120_contract_schema = (
+            REPO_ROOT / "specs" / "004-qa-tc02-v120-upgrades" / "contracts" / "outline-schema.json"
+        )
+        if v120_contract_schema.is_file():
+            assert ref_schema == v120_contract_schema.read_bytes()
+
+        # 5. scripts/install.ps1 -LiteralPath sync produces exact 13 runtime files
+        ps_exe = _find_powershell()
+        target_dir = tmp_path / "Đóng gói [Skill v1.2.0]" / "v-pdf-bookmark"
+        proc = subprocess.run(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(INSTALL_PS1),
+                "-TargetDir",
+                str(target_dir),
+                "-Clean",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        receipt = json.loads(proc.stdout.strip())
+        assert receipt["status"] == "OK"
+        assert receipt["files_copied"] == 13
+
+
+
+

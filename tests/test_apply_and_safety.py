@@ -2262,3 +2262,256 @@ class TestV110SegmentOffsetRecalibration:
         assert not (tmp_path / "should_not_exist.pdf").exists()
 
 
+class TestV120DegradedOneShotGuardAndExportApply:
+    """T005 (US1 / FR-004, FR-005, SC-001, SC-002)."""
+
+    def test_degraded_existing_toc_blocks_one_shot_and_inspect_export_applies_cleanly(
+        self, pdf_valid_links_toc: Path, tmp_path: Path
+    ) -> None:
+        import unicodedata
+
+        from _toc_sanitizer import validate_verification_receipt
+
+        # Start from a clean Tier-1 clickable-links PDF (which normally has one_shot_eligible == True)
+        # and embed a pre-existing degraded outline (NFD title + malformed title).
+        degraded_pdf = tmp_path / "clickable_with_degraded_toc.pdf"
+        doc = pymupdf.open(str(pdf_valid_links_toc))
+        doc.set_toc(
+            [
+                [1, "Chương 1: Giới thiệu", 2],
+                [2, unicodedata.normalize("NFD", "1.1 Mục tiêu nghiên cứu"), 4],
+                [1, "PL-2.1 Phương pháp (tr.6)", 6],
+                [2, "2.1 Thiết kế mô hình", 8],
+                [1, "Chương 3: Kết luận", 11],
+            ]
+        )
+        doc.save(str(degraded_pdf))
+        doc.close()
+
+        # 1. probe MUST classify existing_toc as "degraded" and block blind 1-shot overwrite!
+        probe_out = tmp_path / "probe_degraded_guard.json"
+        p_pr = _run_cli("probe", "--pdf", str(degraded_pdf), "--out", str(probe_out))
+        assert p_pr.returncode == 0, p_pr.stderr + p_pr.stdout
+        manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+        assert manifest["recommended_tier"] == "link_goto"
+        assert manifest["existing_toc"]["status"] == "degraded"
+        assert manifest["one_shot_eligible"] is False
+        assert manifest["existing_toc_review_required"] is True
+        assert manifest["existing_toc_action"] == "inspect_existing_toc_first"
+
+        # 2. inspect-toc --export-outline exports 100% of nodes ready to apply cleanly
+        exported_outline = tmp_path / "exported_from_degraded.json"
+        p_ins = _run_cli(
+            "inspect-toc",
+            "--pdf",
+            str(degraded_pdf),
+            "--export-outline",
+            str(exported_outline),
+        )
+        assert p_ins.returncode == 0, p_ins.stderr + p_ins.stdout
+        assert exported_outline.is_file()
+
+        # Clean up the malformed entry title in exported outline (simulating 1-turn refinement) and apply
+        out_doc = json.loads(exported_outline.read_text(encoding="utf-8"))
+        assert len(out_doc["entries"]) == 5
+        assert unicodedata.is_normalized("NFC", out_doc["entries"][1]["title"])
+        out_doc["entries"][2]["title"] = "Chương 2: Phương pháp"
+        exported_outline.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        applied_pdf = tmp_path / "degraded_rebuilt.pdf"
+        p_app = _run_cli(
+            "apply",
+            "--pdf",
+            str(degraded_pdf),
+            "--outline",
+            str(exported_outline),
+            "--out",
+            str(applied_pdf),
+        )
+        assert p_app.returncode == 0, p_app.stderr + p_app.stdout
+        rcpt = json.loads(p_app.stdout)
+        assert validate_verification_receipt(rcpt) == []
+        assert rcpt["status"] == "PASS"
+        assert rcpt["actual_bookmark_count"] == 5
+
+        # Re-probing the rebuilt PDF yields status == "healthy", quality_flags == [], ux_flags == []
+        reprobe = tmp_path / "reprobe_rebuilt.json"
+        p_re = _run_cli("probe", "--pdf", str(applied_pdf), "--out", str(reprobe))
+        assert p_re.returncode == 0, p_re.stderr + p_re.stdout
+        rm = json.loads(reprobe.read_text(encoding="utf-8"))
+        assert rm["existing_toc"]["status"] == "healthy"
+        assert rm["existing_toc"]["quality_flags"] == []
+        assert rm["existing_toc"]["ux_flags"] == []
+
+
+class TestV120SameSourceTempCleanupAndLevel4Depth:
+    """T026 (US4 / FR-013, FR-014, SC-006)."""
+
+    def test_same_source_under_1h_job_dir_cleanup_protects_concurrent_other_pdfs_and_honors_job_dir(
+        self, pdf_front_toc_roman: Path, pdf_fullscreen: Path, tmp_path: Path
+    ) -> None:
+        import time
+
+        from vpdf_bookmark import cleanup_session_temp_files, get_temp_root
+
+        temp_root = get_temp_root()
+        temp_root.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+
+        sha_a = _sha256(pdf_front_toc_roman)
+        sha_b = _sha256(pdf_fullscreen)
+
+        # 1. Direct unit check on cleanup_session_temp_files
+        job_probe_a = temp_root / "job_unit_probe_a"
+        job_probe_a.mkdir()
+        (job_probe_a / "probe.json").write_text(
+            json.dumps({"source_sha256": sha_a, "page_count": 20}), encoding="utf-8"
+        )
+        job_probe_b = temp_root / "job_unit_probe_b"
+        job_probe_b.mkdir()
+        (job_probe_b / "probe.json").write_text(
+            json.dumps({"source_sha256": sha_b, "page_count": 4}), encoding="utf-8"
+        )
+        job_mixed = temp_root / "job_unit_mixed"
+        job_mixed.mkdir()
+        (job_mixed / "probe_a.json").write_text(json.dumps({"source_sha256": sha_a}), encoding="utf-8")
+        (job_mixed / "probe_b.json").write_text(json.dumps({"source_sha256": sha_b}), encoding="utf-8")
+        job_empty = temp_root / "job_unit_empty"
+        job_empty.mkdir()
+        (job_empty / "notes.txt").write_text("in progress", encoding="utf-8")
+
+        outside_dir = tmp_path / "outside_protected_dir"
+        outside_dir.mkdir()
+        (outside_dir / "keep.txt").write_text("never delete outside temp_root", encoding="utf-8")
+
+        summary = cleanup_session_temp_files(
+            sha_a,
+            job_dir=outside_dir,
+            keep_outline=True,
+            now=now_ts,
+        )
+        assert summary["pruned_same_source_job_dirs"] == 1
+        assert not job_probe_a.exists()
+        assert job_probe_b.is_dir()
+        assert job_mixed.is_dir()
+        assert job_empty.is_dir()
+        assert outside_dir.is_dir() and (outside_dir / "keep.txt").is_file()
+
+        # 2. End-to-end CLI apply test: sibling job_probe_a (<1h) + job_apply_a + explicit --job-dir
+        #    ALL cleaned immediately after PASS, while job_probe_b (<1h) & <sha_a[:8]>/outline.json survive!
+        cli_probe_a = temp_root / "job_cli_probe_a"
+        (cli_probe_a / "sub").mkdir(parents=True)
+        (cli_probe_a / "sub" / "probe.json").write_text(
+            json.dumps({"source_sha256": sha_a}), encoding="utf-8"
+        )
+        cli_extra_a = temp_root / "job_cli_extra_a"
+        cli_extra_a.mkdir()
+        (cli_extra_a / "renders.txt").write_text("temp render marker", encoding="utf-8")
+        cli_apply_a = temp_root / "job_cli_apply_a"
+        cli_apply_a.mkdir()
+        outline_a = cli_apply_a / "outline.json"
+        outline_a.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "source_sha256": sha_a,
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": [
+                        {"level": 1, "title": "Lời nói đầu", "page": 2},
+                        {"level": 1, "title": "Chương 1: Tổng quan về Kiến trúc", "page": 5},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        out_pdf_a = tmp_path / "pdf_a_applied.pdf"
+        proc = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_a),
+            "--job-dir",
+            str(cli_extra_a),
+            "--out",
+            str(out_pdf_a),
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert json.loads(proc.stdout)["status"] == "PASS"
+
+        # All 3 same-source / explicit job dirs for PDF A removed immediately!
+        assert not cli_apply_a.exists()
+        assert not cli_probe_a.exists()
+        assert not cli_extra_a.exists()
+        # Session outline for 1-turn follow-up preserved!
+        assert (temp_root / sha_a[:8] / "outline.json").is_file()
+        # Concurrent <1h job dir for PDF B untouched 100%!
+        assert job_probe_b.is_dir() and (job_probe_b / "probe.json").is_file()
+
+    def test_default_max_depth_none_preserves_level_4_technical_hierarchy(
+        self, pdf_front_toc_roman: Path, tmp_path: Path
+    ) -> None:
+        from _toc_sanitizer import validate_verification_receipt
+
+        outline_l4 = tmp_path / "outline_level4_appendix.json"
+        entries_l4 = [
+            {"level": 1, "title": "PHỤ LỤC 10: PHÉP THỬ VẬT LÝ", "page": 5},
+            {"level": 2, "title": "10.12 Phép thử độ hòa tan", "page": 6},
+            {"level": 3, "title": "10.12.2 Thiết bị giỏ quay và cánh khuấy", "page": 7},
+            {"level": 4, "title": "Bảng 10.12.2.1 Thông số hiệu chuẩn tốc độ khuấy", "page": 8},
+            {"level": 4, "title": "Bảng 10.12.2.2 Giới hạn dung sai độ hòa tan", "page": 9},
+            {"level": 1, "title": "PHỤ LỤC 11: PHÉP THỬ HÓA HỌC", "page": 12},
+        ]
+        outline_l4.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(pdf_front_toc_roman),
+                    "extraction_tier": "custom",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": entries_l4,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Default apply (no --max-depth) MUST preserve all 4 levels intact!
+        out_l4 = tmp_path / "out_level4_default.pdf"
+        p_def = _run_cli("apply", "--pdf", str(pdf_front_toc_roman), "--outline", str(outline_l4), "--out", str(out_l4))
+        assert p_def.returncode == 0, p_def.stderr + p_def.stdout
+        rcpt_l4 = json.loads(p_def.stdout)
+        assert validate_verification_receipt(rcpt_l4) == []
+        assert rcpt_l4["status"] == "PASS"
+        assert rcpt_l4["max_depth"] == 4
+        assert rcpt_l4["actual_bookmark_count"] == 6
+        with pymupdf.open(str(out_l4)) as od:
+            assert [r[0] for r in od.get_toc()] == [1, 2, 3, 4, 4, 1]
+
+        # Explicit --max-depth 3 truncates Level 4 cleanly
+        out_l3 = tmp_path / "out_level3_capped.pdf"
+        p_cap = _run_cli(
+            "apply",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--outline",
+            str(outline_l4),
+            "--out",
+            str(out_l3),
+            "--max-depth",
+            "3",
+        )
+        assert p_cap.returncode == 0, p_cap.stderr + p_cap.stdout
+        rcpt_l3 = json.loads(p_cap.stdout)
+        assert rcpt_l3["max_depth"] == 3
+        assert rcpt_l3["actual_bookmark_count"] == 4
+
+
+
+

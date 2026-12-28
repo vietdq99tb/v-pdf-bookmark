@@ -1137,3 +1137,751 @@ class TestV110MixedTocTier3LayoutAndRunningHeaderResets:
             2: (842.0, [_mk_margin("1")]),
         }
         assert _detect_printed_page_resets(labelled_frags) == [2]
+
+
+class TestV120DeepExistingTocAuditAndInspectToc:
+    """T004 (US1 / FR-001..FR-005, SC-001, SC-002)."""
+
+    def test_degraded_existing_toc_defects_hidden_after_item_15_and_ux_flags(
+        self, tmp_path: Path
+    ) -> None:
+        import unicodedata
+
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "degraded_160p_tc02.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 161):
+            pg = doc.new_page(width=595, height=842)
+            if p in (1, 158):
+                _insert_vn_text(pg, (72, 100), f"Nội dung trang {p}", fontsize=12)
+
+        # Build 30-node 2-level outline (>25 nodes) where nodes 1..15 are clean and ALL defects sit after item 15!
+        toc_full: list[list] = []
+        # Nodes 1..15 (indices 0..14): clean, monotonic, pages 1..30 (spacing ~2 pages)
+        for idx in range(15):
+            lvl = 1 if idx % 3 == 0 else 2
+            pg = idx * 2 + 1
+            toc_full.append(
+                [
+                    lvl,
+                    f"Mục chuẩn số {idx + 1}: Dược liệu sạch",
+                    pg,
+                    {"kind": pymupdf.LINK_GOTO, "page": pg - 1, "to": pymupdf.Point(0, 0), "zoom": 0.0, "collapse": False},
+                ]
+            )
+
+        # Nodes 16..30 (indices 15..29): hidden defects after item 15
+        nfd_title = unicodedata.normalize("NFD", "Chương 16: Tiếng Việt dấu tổ hợp rời")
+        defects = [
+            # idx 15: NFD title + nonzero zoom (1.5)
+            [1, nfd_title, 32, {"kind": pymupdf.LINK_GOTO, "page": 31, "to": pymupdf.Point(0, 0), "zoom": 1.5, "collapse": False}],
+            # idx 16: child pointing BEFORE parent (page 30 < parent page 32)
+            [2, "16.1 Mục con trỏ trước cha", 30, {"kind": pymupdf.LINK_GOTO, "page": 29, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 17: normal child advancing to 35
+            [2, "16.2 Mục con hợp lệ", 35, {"kind": pymupdf.LINK_GOTO, "page": 34, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 18: sibling stepping backward (page 33 < prev L2 sibling page 35)
+            [2, "16.3 Anh em lùi trang", 33, {"kind": pymupdf.LINK_GOTO, "page": 32, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 19: unbalanced open parenthesis
+            [1, "Bạch chỉ (rễ", 37, {"kind": pymupdf.LINK_GOTO, "page": 36, "to": pymupdf.Point(0, 0), "zoom": 0.0, "collapse": False}],
+            # idx 20: unbalanced close paren + orphan lowercase fragment
+            [2, "vỏ cành)", 38, {"kind": pymupdf.LINK_GOTO, "page": 37, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 21: raw appendix code prefix PL-9.4
+            [2, "PL-9.4 Thử nghiệm độ hòa tan", 40, {"kind": pymupdf.LINK_GOTO, "page": 39, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 22: embedded page reference (tr.1258)
+            [2, "Chuyên luận Cam thảo (tr.1258)", 42, {"kind": pymupdf.LINK_GOTO, "page": 41, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 23: split Vietnamese syllable ("dượ c")
+            [2, "Kiểm nghiệm dượ c liệu", 44, {"kind": pymupdf.LINK_GOTO, "page": 43, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 24: split Vietnamese syllable ("hó a")
+            [2, "Phân tích hó a lý", 46, {"kind": pymupdf.LINK_GOTO, "page": 45, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 25: orphan lowercase continuation fragment (no parens)
+            [2, "của các dẫn chất tinh khiết", 48, {"kind": pymupdf.LINK_GOTO, "page": 47, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 26..28: normal entries up to page 54
+            [1, "Chương 17: Phụ lục tổng quát", 50, {"kind": pymupdf.LINK_GOTO, "page": 49, "to": pymupdf.Point(0, 0), "zoom": 0.0, "collapse": False}],
+            [2, "17.1 Phương pháp chung", 52, {"kind": pymupdf.LINK_GOTO, "page": 51, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            [2, "17.2 Tiêu chuẩn đối chiếu", 54, {"kind": pymupdf.LINK_GOTO, "page": 53, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+            # idx 29: huge anomalous uncovered gap 54 -> 158 (span = 104 >= 50 and >= 5*median_gap!)
+            [1, "Chỉ mục cuối sách", 158, {"kind": pymupdf.LINK_GOTO, "page": 157, "to": pymupdf.Point(0, 0), "zoom": 0.0}],
+        ]
+        toc_full.extend(defects)
+        doc.set_toc(toc_full, collapse=0)
+        # Intentionally leave /PageMode unset ("") so missing_page_mode_outlines triggers
+        doc.save(str(pdf_path))
+        doc.close()
+
+        probe_out = tmp_path / "probe_degraded.json"
+        proc = _run_cli("probe", "--pdf", str(pdf_path), "--out", str(probe_out))
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        stdout_sum = json.loads(proc.stdout)
+        manifest = json.loads(probe_out.read_text(encoding="utf-8"))
+
+        et = manifest["existing_toc"]
+        assert et["status"] == "degraded"
+        assert et["count"] == 30
+        assert manifest["one_shot_eligible"] is False
+        assert manifest["existing_toc_review_required"] is True
+        assert manifest["existing_toc_action"] == "inspect_existing_toc_first"
+
+        qflags = set(et["quality_flags"])
+        assert {
+            "non_nfc_title",
+            "non_monotonic_outline",
+            "malformed_or_fragment_title",
+            "large_uncovered_gap",
+        } <= qflags
+
+        uflags = set(et["ux_flags"])
+        assert {
+            "missing_page_mode_outlines",
+            "uncollapsed_large_outline",
+            "nonzero_zoom_dest",
+        } <= uflags
+
+        counts = et["audit_counts"]
+        assert counts["non_nfc_count"] >= 1
+        assert counts["backward_jump_count"] >= 2
+        assert counts["sibling_backward_count"] >= 1
+        assert counts["child_before_parent_count"] >= 1
+        assert counts["malformed_title_count"] >= 7
+        assert counts["large_gap_count"] >= 1
+        assert counts["max_uncovered_gap"] == 104
+        assert counts["collapsed_parent_count"] == 0
+        assert counts["nonzero_zoom_count"] >= 1
+
+        # Stdout summary must echo new routing hints, ux_flags, and audit_counts
+        assert stdout_sum["existing_toc_review_required"] is True
+        assert stdout_sum["existing_toc_action"] == "inspect_existing_toc_first"
+        assert stdout_sum["existing_toc"]["status"] == "degraded"
+        assert set(stdout_sum["existing_toc"]["ux_flags"]) == uflags
+        assert stdout_sum["existing_toc"]["audit_counts"] == counts
+
+        # Chunk probe (--pages) must ALSO emit additive routing keys cleanly
+        chunk_probe = tmp_path / "probe_degraded_chunk.json"
+        p_ch = _run_cli("probe", "--pdf", str(pdf_path), "--pages", "1-10", "--out", str(chunk_probe))
+        assert p_ch.returncode == 0, p_ch.stderr + p_ch.stdout
+        ch_stdout = json.loads(p_ch.stdout)
+        ch_manifest = json.loads(chunk_probe.read_text(encoding="utf-8"))
+        assert ch_manifest["existing_toc_review_required"] is True
+        assert ch_manifest["existing_toc_action"] == "inspect_existing_toc_first"
+        assert ch_stdout["existing_toc_review_required"] is True
+        assert ch_stdout["existing_toc_action"] == "inspect_existing_toc_first"
+
+    def test_zero_false_positives_on_three_chapter_150p_book_and_vpdf_apply_output(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        # 1. 150-page book with 3 long chapters (50 pages each) + normal Vietnamese words ("và", "của", "sở")
+        book_3ch = tmp_path / "book_3ch_150p.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 151):
+            pg = doc.new_page(width=595, height=842)
+            if i in (1, 51, 101):
+                _insert_vn_text(pg, (72, 90), f"Chương {((i - 1) // 50) + 1}", fontsize=16, bold=True)
+        doc.set_toc(
+            [
+                [1, "Chương 1: Sở Y tế và Kế hoạch triển khai", 1],
+                [1, "Chương 2: Đánh giá của Hội đồng chuyên môn", 51],
+                [1, "Chương 3: Tổng kết và Kiến nghị", 101],
+            ]
+        )
+        doc.set_pagemode("UseOutlines")
+        doc.save(str(book_3ch))
+        doc.close()
+
+        probe_3ch = tmp_path / "probe_3ch.json"
+        p1 = _run_cli("probe", "--pdf", str(book_3ch), "--out", str(probe_3ch))
+        assert p1.returncode == 0, p1.stderr + p1.stdout
+        m1 = json.loads(probe_3ch.read_text(encoding="utf-8"))
+        assert m1["existing_toc"]["status"] == "healthy"
+        assert m1["existing_toc"]["quality_flags"] == []
+        assert m1["existing_toc"]["ux_flags"] == []
+        assert m1["existing_toc"]["audit_counts"]["large_gap_count"] == 0
+        assert m1["existing_toc"]["audit_counts"]["malformed_title_count"] == 0
+        assert m1["existing_toc_review_required"] is False
+        assert m1["existing_toc_action"] == "inspect_existing_toc_first"
+
+        # 2. 60-page PDF with 35 entries (2 levels) written via v-pdf-bookmark apply (auto collapse + UseOutlines)
+        src_60 = tmp_path / "book_60p.pdf"
+        d60 = pymupdf.open()
+        for i in range(1, 61):
+            pg = d60.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 100), f"Nội dung trang {i}", fontsize=11)
+        d60.save(str(src_60))
+        d60.close()
+
+        entries_35 = []
+        for ch in range(1, 8):
+            base = (ch - 1) * 8 + 1
+            entries_35.append({"level": 1, "title": f"Chương {ch}: Sở khoa học và công nghệ", "page": base})
+            for sub in range(1, 5):
+                entries_35.append({"level": 2, "title": f"{ch}.{sub} Mục con của chương {ch}", "page": base + sub})
+        assert len(entries_35) == 35
+
+        outline_35 = tmp_path / "outline_35.json"
+        outline_35.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_pdf": str(src_60),
+                    "extraction_tier": "printed_toc",
+                    "chunked": False,
+                    "confidence": "high",
+                    "entries": entries_35,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        applied_60 = tmp_path / "book_60p_applied.pdf"
+        p_app = _run_cli("apply", "--pdf", str(src_60), "--outline", str(outline_35), "--out", str(applied_60))
+        assert p_app.returncode == 0, p_app.stderr + p_app.stdout
+
+        probe_app = tmp_path / "probe_applied_60.json"
+        p2 = _run_cli("probe", "--pdf", str(applied_60), "--out", str(probe_app))
+        assert p2.returncode == 0, p2.stderr + p2.stdout
+        m2 = json.loads(probe_app.read_text(encoding="utf-8"))
+        assert m2["existing_toc"]["status"] == "healthy"
+        assert m2["existing_toc"]["quality_flags"] == []
+        assert m2["existing_toc"]["ux_flags"] == []
+        assert m2["existing_toc"]["audit_counts"]["collapsed_parent_count"] == 7
+        assert m2["existing_toc"]["audit_counts"]["nonzero_zoom_count"] == 0
+        assert m2["existing_toc_review_required"] is False
+
+    def test_inspect_toc_exports_100_percent_800_nodes_password_and_empty_guard(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+        import unicodedata
+
+        from _toc_sanitizer import validate_outline_document
+
+        # 1. 800-node PDF with defects deep inside the tree
+        pdf_800 = tmp_path / "toc_800_nodes.pdf"
+        doc = pymupdf.open()
+        for _ in range(200):
+            doc.new_page(width=595, height=842)
+
+        toc_800: list[list] = []
+        for i in range(800):
+            rem = i % 20
+            lvl = 1 if rem == 0 else (2 if rem in (1, 5, 9, 13, 17) else 3)
+            pg = min(200, (i // 4) + 1)
+            title = f"Chuyên luận số {i + 1}"
+            if i == 500:
+                title = unicodedata.normalize("NFD", "Chuyên luận tiếng Việt NFD số 501")
+            elif i == 600:
+                title = "PL-12.5 Phụ lục kỹ thuật (tr.601)"
+            elif i == 700:
+                pg = max(1, pg - 5)  # Backward jump deep at node 701
+            toc_800.append([lvl, title, pg])
+        doc.set_toc(toc_800, collapse=0)
+        doc.save(str(pdf_800))
+        doc.close()
+
+        report_file = tmp_path / "inspect_800_report.json"
+        export_file = tmp_path / "inspect_800_outline.json"
+        p_ins = _run_cli(
+            "inspect-toc",
+            "--pdf",
+            str(pdf_800),
+            "--out",
+            str(report_file),
+            "--export-outline",
+            str(export_file),
+        )
+        assert p_ins.returncode == 0, p_ins.stderr + p_ins.stdout
+        summary = json.loads(p_ins.stdout)
+        assert summary["status"] == "OK"
+        assert Path(summary["out_file"]).resolve() == report_file.resolve()
+        assert Path(summary["export_outline_file"]).resolve() == export_file.resolve()
+        assert summary["existing_toc_status"] == "degraded"
+        assert summary["count"] == 800
+        assert summary["max_depth"] == 3
+        assert "non_nfc_title" in summary["quality_flags"]
+        assert "malformed_or_fragment_title" in summary["quality_flags"]
+        assert "non_monotonic_outline" in summary["quality_flags"]
+        assert "missing_page_mode_outlines" in summary["ux_flags"]
+        assert "uncollapsed_large_outline" in summary["ux_flags"]
+
+        envelope = json.loads(report_file.read_text(encoding="utf-8"))
+        assert envelope["status"] == "OK"
+        assert len(envelope["source_sha256"]) == 64
+        ar = envelope["audit_report"]
+        assert ar["count"] == 800
+        assert ar["page_count"] == 200
+        assert sum(ar["level_counts"].values()) == 800
+        assert any(e["index"] == 500 for e in ar["non_nfc_entries"])
+        assert any(e["index"] == 600 and "appendix_code_prefix" in e["reasons"] and "embedded_page_ref" in e["reasons"] for e in ar["malformed_entries"])
+        assert any(j["index"] == 700 for j in ar["backward_jumps"])
+        assert isinstance(ar["top_gaps"], list) and len(ar["top_gaps"]) <= 5
+
+        exported_doc = json.loads(export_file.read_text(encoding="utf-8"))
+        assert exported_doc == envelope["outline_document"]
+        assert len(exported_doc["entries"]) == 800
+        assert exported_doc["extraction_tier"] == "custom"
+        assert exported_doc["one_shot_eligible"] is False
+        assert validate_outline_document(exported_doc, page_count=200) == []
+
+        # Calling inspect-toc without --out streams full InspectTocEnvelope to stdout
+        p_stdout = _run_cli("inspect-toc", "--pdf", str(pdf_800))
+        assert p_stdout.returncode == 0, p_stdout.stderr + p_stdout.stdout
+        streamed = json.loads(p_stdout.stdout)
+        assert streamed["status"] == "OK"
+        assert len(streamed["outline_document"]["entries"]) == 800
+
+        # 2. Password-locked PDF with existing TOC -> Exit 3 without pw, Exit 0 with --password-env
+        pw_pdf = tmp_path / "pw_existing_toc.pdf"
+        pw_doc = pymupdf.open()
+        for _ in range(5):
+            pw_doc.new_page(width=595, height=842)
+        pw_doc.set_toc([[1, "Chương 1: Bảo mật", 1], [1, "Chương 2: Kết thúc", 4]])
+        pw_doc.save(
+            str(pw_pdf),
+            encryption=pymupdf.PDF_ENCRYPT_AES_256,
+            owner_pw="owner_pw",
+            user_pw="open_secret_99",
+            permissions=int(pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_MODIFY),
+        )
+        pw_doc.close()
+
+        p_nopw = _run_cli("inspect-toc", "--pdf", str(pw_pdf))
+        assert p_nopw.returncode == 3
+        assert json.loads(p_nopw.stdout)["error_code"] == "AUTH_OR_PERMISSION_BLOCKED"
+
+        env = dict(os.environ)
+        env["VPDF_INSPECT_PW"] = "open_secret_99"
+        pw_export = tmp_path / "pw_exported_outline.json"
+        p_pw = subprocess.run(
+            [
+                sys.executable,
+                str(CLI),
+                "inspect-toc",
+                "--pdf",
+                str(pw_pdf),
+                "--export-outline",
+                str(pw_export),
+                "--password-env",
+                "VPDF_INSPECT_PW",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=False,
+        )
+        assert p_pw.returncode == 0, p_pw.stderr + p_pw.stdout
+        assert "open_secret_99" not in p_pw.stdout
+        assert "open_secret_99" not in p_pw.stderr
+        assert len(json.loads(pw_export.read_text(encoding="utf-8"))["entries"]) == 2
+
+        # 3. 0-bookmark PDF with --export-outline -> Exit 2 INVALID_INPUT and file NOT written
+        empty_pdf = tmp_path / "empty_toc.pdf"
+        ed = pymupdf.open()
+        ed.new_page(width=595, height=842)
+        ed.save(str(empty_pdf))
+        ed.close()
+
+        bad_export = tmp_path / "should_not_exist_outline.json"
+        p_empty_exp = _run_cli("inspect-toc", "--pdf", str(empty_pdf), "--export-outline", str(bad_export))
+        assert p_empty_exp.returncode == 2
+        assert json.loads(p_empty_exp.stdout)["error_code"] == "INVALID_INPUT"
+        assert not bad_export.exists()
+
+        # Without --export-outline -> Exit 0 with outline_document is None
+        p_empty_ok = _run_cli("inspect-toc", "--pdf", str(empty_pdf))
+        assert p_empty_ok.returncode == 0
+        empty_env = json.loads(p_empty_ok.stdout)
+        assert empty_env["audit_report"]["status"] == "empty"
+        assert empty_env["outline_document"] is None
+
+    def test_single_node_outline_with_non_fatal_quality_flags_stays_broken(
+        self, tmp_path: Path
+    ) -> None:
+        """T033 (FR-002): 1-node outlines must ALWAYS classify as 'broken' (precedence:
+        broken > degraded > flat > healthy), even when carrying non-fatal quality_flags
+        such as non_nfc_title or malformed_or_fragment_title.
+        """
+        import unicodedata
+
+        from _pdf_probe import audit_existing_toc, inspect_existing_toc
+
+        def _make_pdf_with_toc(name: str, toc: list[list], pages: int = 10) -> Path:
+            p = tmp_path / name
+            d = pymupdf.open()
+            for _ in range(pages):
+                d.new_page(width=595, height=842)
+            d.set_toc(toc)
+            d.save(str(p))
+            d.close()
+            return p
+
+        # 1. Clean 1-node outline -> broken
+        p_clean = _make_pdf_with_toc("single_clean.pdf", [[1, "Chương 1: Tổng quan", 1]])
+        with pymupdf.open(str(p_clean)) as d:
+            aud_clean = audit_existing_toc(d)
+        assert aud_clean["status"] == "broken"
+        assert aud_clean["quality_flags"] == []
+
+        # 2. 1-node outline with NFD title -> MUST remain broken (not upgraded to degraded)
+        nfd_title = unicodedata.normalize("NFD", "Chương 1: Tổng quan tiếng Việt")
+        p_nfd = _make_pdf_with_toc("single_nfd.pdf", [[1, nfd_title, 1]])
+        with pymupdf.open(str(p_nfd)) as d:
+            aud_nfd = audit_existing_toc(d)
+            ins_nfd = inspect_existing_toc(d, source_pdf=p_nfd, source_sha256="0" * 64)
+        assert aud_nfd["status"] == "broken"
+        assert "non_nfc_title" in aud_nfd["quality_flags"]
+        assert aud_nfd["audit_counts"]["non_nfc_count"] == 1
+        assert ins_nfd["audit_report"]["status"] == "broken"
+        assert ins_nfd["outline_document"]["confidence"] == "low"
+
+        # Verify CLI probe agrees on status and routing
+        probe_out = tmp_path / "probe_single_nfd.json"
+        proc = _run_cli("probe", "--pdf", str(p_nfd), "--out", str(probe_out))
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        m_nfd = json.loads(probe_out.read_text(encoding="utf-8"))
+        assert m_nfd["existing_toc"]["status"] == "broken"
+        assert "non_nfc_title" in m_nfd["existing_toc"]["quality_flags"]
+        assert m_nfd["existing_toc_action"] == "none"
+
+        # 3. 1-node outline with malformed title (unbalanced paren / PL-prefix / embedded page ref) -> broken
+        p_mal = _make_pdf_with_toc("single_malformed.pdf", [[1, "PL-9.4 Bạch chỉ (rễ (tr.12)", 2]])
+        with pymupdf.open(str(p_mal)) as d:
+            aud_mal = audit_existing_toc(d)
+        assert aud_mal["status"] == "broken"
+        assert "malformed_or_fragment_title" in aud_mal["quality_flags"]
+        assert aud_mal["audit_counts"]["malformed_title_count"] == 1
+
+        # 4. Contrast: 2-node outline on distinct pages with NFD title -> degraded
+        p_two_nfd = _make_pdf_with_toc(
+            "two_node_nfd.pdf",
+            [[1, nfd_title, 1], [1, "Chương 2: Nội dung chính", 5]],
+        )
+        with pymupdf.open(str(p_two_nfd)) as d:
+            aud_two = audit_existing_toc(d)
+        assert aud_two["status"] == "degraded"
+        assert "non_nfc_title" in aud_two["quality_flags"]
+
+
+class TestV120NativeJpegDynamicGridAndValidation:
+    """T010 (US2 / FR-007, FR-008, SC-003)."""
+
+    def _make_textured_scanned_pdf(self, tmp_path: Path, page_count: int = 12) -> Path:
+        """Create a fast synthetic scanned PDF with realistic photographic scan-grain texture
+        so PNG vs native PyMuPDF JPEG compression reflects real scanned book savings (>=5x).
+        """
+        w, h = 420, 594
+        # Deterministic pseudo-random textured RGB page resembling scanned paper with subtle noise & ink
+        raw = bytearray(w * h * 3)
+        seed = 123456789
+        for y in range(h):
+            base_g = 232 - (y % 19)
+            row_off = y * w * 3
+            for x in range(w):
+                seed = (1103515245 * seed + 12345) & 0x7FFFFFFF
+                noise = (seed >> 16) % 27 - 13
+                v = max(0, min(255, base_g - (x % 13) + noise))
+                idx = row_off + x * 3
+                raw[idx] = v
+                raw[idx + 1] = max(0, v - 3)
+                raw[idx + 2] = max(0, v - 8)
+        base_pix = pymupdf.Pixmap(pymupdf.csRGB, w, h, bytes(raw), False)
+        page_png = base_pix.tobytes("png")
+
+        pdf_path = tmp_path / f"textured_scan_{page_count}p.pdf"
+        doc = pymupdf.open()
+        for p in range(1, page_count + 1):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=page_png, keep_proportion=False)
+        doc.save(str(pdf_path))
+        doc.close()
+        return pdf_path
+
+    def test_render_pages_auto_png_vs_native_jpeg_dynamic_grids_and_size_savings(
+        self, tmp_path: Path
+    ) -> None:
+        scan_pdf = self._make_textured_scanned_pdf(tmp_path, page_count=12)
+
+        # 1. <= 6 single pages under default --format auto -> PNG (100% backward compatible)
+        d_single4 = tmp_path / "single4"
+        p_s4 = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(scan_pdf),
+            "--pages",
+            "1-4",
+            "--out-dir",
+            str(d_single4),
+            "--mode",
+            "single",
+            "--dpi",
+            "96",
+        )
+        assert p_s4.returncode == 0, p_s4.stderr + p_s4.stdout
+        s4 = json.loads(p_s4.stdout)
+        assert s4["status"] == "OK"
+        assert s4["mode"] == "single"
+        assert s4["format"] == "png"
+        assert s4["jpeg_quality"] is None
+        assert s4["grid_cols"] is None
+        assert s4["grid_rows"] is None
+        assert len(s4["files"]) == 4
+        assert s4["total_bytes"] == sum(f["bytes"] for f in s4["files"])
+        for f in s4["files"]:
+            fp = Path(f["path"])
+            assert fp.suffix == ".png"
+            assert f["format"] == "png"
+            assert f["bytes"] == fp.stat().st_size > 0
+            assert fp.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+            assert pymupdf.Pixmap(str(fp)).alpha == 0
+
+        # 2. > 6 single pages under --format auto -> auto-switches to native JPEG
+        d_single8 = tmp_path / "single8"
+        p_s8 = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(scan_pdf),
+            "--pages",
+            "1-8",
+            "--out-dir",
+            str(d_single8),
+            "--mode",
+            "single",
+            "--dpi",
+            "96",
+        )
+        assert p_s8.returncode == 0, p_s8.stderr + p_s8.stdout
+        s8 = json.loads(p_s8.stdout)
+        assert s8["format"] == "jpeg"
+        assert s8["jpeg_quality"] == 78
+        assert len(s8["files"]) == 8
+        assert s8["total_bytes"] == sum(f["bytes"] for f in s8["files"])
+        for f in s8["files"]:
+            fp = Path(f["path"])
+            assert fp.suffix == ".jpg"
+            assert f["format"] == "jpeg"
+            assert fp.read_bytes().startswith(b"\xff\xd8\xff")
+            assert pymupdf.Pixmap(str(fp)).alpha == 0
+
+        # 3. 3x2 grid (6 pages/sheet) under --format auto -> JPEG, 5x-15x smaller than equivalent PNG!
+        d_grid_jpg = tmp_path / "grid3x2_jpg"
+        d_grid_png = tmp_path / "grid3x2_png"
+        p_gjpg = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(scan_pdf),
+            "--pages",
+            "1-12",
+            "--out-dir",
+            str(d_grid_jpg),
+            "--mode",
+            "grid",
+            "--grid-cols",
+            "3",
+            "--grid-rows",
+            "2",
+            "--dpi",
+            "90",
+            "--jpeg-quality",
+            "65",
+        )
+        assert p_gjpg.returncode == 0, p_gjpg.stderr + p_gjpg.stdout
+        gjpg = json.loads(p_gjpg.stdout)
+        assert gjpg["format"] == "jpeg"
+        assert gjpg["jpeg_quality"] == 65
+        assert gjpg["grid_cols"] == 3
+        assert gjpg["grid_rows"] == 2
+        assert len(gjpg["files"]) == 2
+        assert gjpg["files"][0]["pages"] == [1, 2, 3, 4, 5, 6]
+        assert gjpg["files"][1]["pages"] == [7, 8, 9, 10, 11, 12]
+        assert Path(gjpg["files"][0]["path"]).read_bytes().startswith(b"\xff\xd8\xff")
+        assert pymupdf.Pixmap(gjpg["files"][0]["path"]).alpha == 0
+
+        p_gpng = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(scan_pdf),
+            "--pages",
+            "1-12",
+            "--out-dir",
+            str(d_grid_png),
+            "--mode",
+            "grid",
+            "--grid-cols",
+            "3",
+            "--grid-rows",
+            "2",
+            "--dpi",
+            "90",
+            "--format",
+            "png",
+        )
+        assert p_gpng.returncode == 0, p_gpng.stderr + p_gpng.stdout
+        gpng = json.loads(p_gpng.stdout)
+        assert gpng["format"] == "png"
+        assert gpng["jpeg_quality"] is None
+        ratio = gpng["total_bytes"] / max(1, gjpg["total_bytes"])
+        assert ratio >= 5.0, f"Expected >=5x JPEG size reduction on scanned grid, got {ratio:.2f}x (png={gpng['total_bytes']}, jpg={gjpg['total_bytes']})"
+
+        # 4. 2x1 tall side-by-side grid with --format jpg alias and --jpeg-quality 82
+        d_grid2x1 = tmp_path / "grid2x1"
+        p_g21 = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(scan_pdf),
+            "--pages",
+            "1-4",
+            "--out-dir",
+            str(d_grid2x1),
+            "--mode",
+            "grid",
+            "--grid-cols",
+            "2",
+            "--grid-rows",
+            "1",
+            "--format",
+            "jpg",
+            "--jpeg-quality",
+            "82",
+            "--dpi",
+            "96",
+        )
+        assert p_g21.returncode == 0, p_g21.stderr + p_g21.stdout
+        g21 = json.loads(p_g21.stdout)
+        assert g21["format"] == "jpeg"
+        assert g21["jpeg_quality"] == 82
+        assert g21["grid_cols"] == 2
+        assert g21["grid_rows"] == 1
+        assert len(g21["files"]) == 2
+        assert g21["files"][0]["pages"] == [1, 2]
+        assert g21["files"][1]["pages"] == [3, 4]
+        # 2x1 portrait pages side-by-side must be wider than tall
+        assert g21["files"][0]["width"] > g21["files"][0]["height"]
+
+    @pytest.mark.parametrize(
+        "extra_args",
+        [
+            ["--grid-cols", "0"],
+            ["--grid-cols", "5"],
+            ["--grid-cols", "-1"],
+            ["--grid-cols", "abc"],
+            ["--grid-rows", "0"],
+            ["--grid-rows", "5"],
+            ["--grid-rows", "-2"],
+            ["--jpeg-quality", "29"],
+            ["--jpeg-quality", "96"],
+            ["--jpeg-quality", "-5"],
+            ["--jpeg-quality", "high"],
+            ["--format", "bmp"],
+            ["--format", "-png"],
+            ["--dpi", "10"],
+            ["--dpi", "700"],
+            ["--dpi", "-96"],
+        ],
+    )
+    def test_render_pages_invalid_format_grid_quality_and_dpi_return_exit_2_json(
+        self, pdf_front_toc_roman: Path, tmp_path: Path, extra_args: list[str]
+    ) -> None:
+        proc = _run_cli(
+            "render-pages",
+            "--pdf",
+            str(pdf_front_toc_roman),
+            "--pages",
+            "1-2",
+            "--out-dir",
+            str(tmp_path / "bad_render_opts"),
+            "--mode",
+            "grid",
+            *extra_args,
+        )
+        assert proc.returncode == 2, f"Expected exit 2 for {extra_args}, got {proc.returncode}\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+        assert "Traceback" not in proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "ERROR"
+        assert payload["error_code"] == "INVALID_INPUT"
+        assert payload["exit_code"] == 2
+
+
+class TestV120FullVisualSweepFlagOver300Pages:
+    """T019 (US3 / FR-011)."""
+
+    def _make_fast_scanned_pdf(self, path: Path, page_count: int, *, fake_ocr: bool = False) -> Path:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 56), False)
+        pix.set_rect(pix.irect, (255, 255, 255))
+        tiny_png = pix.tobytes("png")
+        doc = pymupdf.open()
+        for num in range(1, page_count + 1):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=tiny_png, keep_proportion=False)
+            if fake_ocr:
+                garbled = (
+                    f"Chu'o'ng l\ufffd Di6u {num} \ufffd\ufffd\ue001\ue002 "
+                    "M\ufffd\ufffd c l\ufffd c kh\ufffdng h\ufffdp l\ufffd " * 3
+                )
+                pg.insert_text((72, 100), garbled, fontname="helv", fontsize=11, render_mode=3)
+        doc.save(str(path))
+        doc.close()
+        return path
+
+    def test_full_visual_sweep_required_true_over_300p_scans_and_false_otherwise(
+        self, pdf_scanned_heavy: Path, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        # 1. 305-page scanned_image_only PDF -> full_visual_sweep_required == True, one_shot_eligible == False
+        scan_305 = self._make_fast_scanned_pdf(tmp_path / "scan_305p.pdf", 305)
+        out_305 = tmp_path / "probe_305.json"
+        p_305 = _run_cli("probe", "--pdf", str(scan_305), "--out", str(out_305))
+        assert p_305.returncode == 0, p_305.stderr + p_305.stdout
+        sum_305 = json.loads(p_305.stdout)
+        m_305 = json.loads(out_305.read_text(encoding="utf-8"))
+        assert m_305["text_health"]["classification"] == "scanned_image_only"
+        assert m_305["full_visual_sweep_required"] is True
+        assert m_305["visual_toc_check_required"] is True
+        assert m_305["one_shot_eligible"] is False
+        assert sum_305["full_visual_sweep_required"] is True
+
+        # Chunk probe (--pages 1-10) on the 305p scan -> full_visual_sweep_required == False
+        out_305_chunk = tmp_path / "probe_305_chunk.json"
+        p_305c = _run_cli("probe", "--pdf", str(scan_305), "--pages", "1-10", "--out", str(out_305_chunk))
+        assert p_305c.returncode == 0, p_305c.stderr + p_305c.stdout
+        assert json.loads(p_305c.stdout)["full_visual_sweep_required"] is False
+        assert json.loads(out_305_chunk.read_text(encoding="utf-8"))["full_visual_sweep_required"] is False
+
+        # 2. 305-page hybrid_fake_ocr PDF -> full_visual_sweep_required == True
+        fake_305 = self._make_fast_scanned_pdf(tmp_path / "fake_305p.pdf", 305, fake_ocr=True)
+        out_fake = tmp_path / "probe_fake_305.json"
+        p_fake = _run_cli("probe", "--pdf", str(fake_305), "--out", str(out_fake))
+        assert p_fake.returncode == 0, p_fake.stderr + p_fake.stdout
+        m_fake = json.loads(out_fake.read_text(encoding="utf-8"))
+        assert m_fake["text_health"]["classification"] == "hybrid_fake_ocr"
+        assert m_fake["full_visual_sweep_required"] is True
+        assert json.loads(p_fake.stdout)["full_visual_sweep_required"] is True
+
+        # 3. Exactly 300-page scanned PDF (boundary <= 300) and 35p scanned PDF -> False
+        scan_300 = self._make_fast_scanned_pdf(tmp_path / "scan_300p.pdf", 300)
+        for idx, spdf in enumerate((scan_300, pdf_scanned_heavy)):
+            out_le = tmp_path / f"probe_le300_{idx}.json"
+            p_le = _run_cli("probe", "--pdf", str(spdf), "--out", str(out_le))
+            assert p_le.returncode == 0, p_le.stderr + p_le.stdout
+            assert json.loads(out_le.read_text(encoding="utf-8"))["full_visual_sweep_required"] is False
+            assert json.loads(p_le.stdout)["full_visual_sweep_required"] is False
+
+        # 4. 305-page digital_clean PDF -> full_visual_sweep_required == False
+        dig_305 = tmp_path / "digital_305p.pdf"
+        dd = pymupdf.open()
+        for num in range(1, 306):
+            pg = dd.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 120), f"Nội dung văn bản số sạch trang {num} phục vụ kiểm thử.", fontsize=11)
+        dd.save(str(dig_305))
+        dd.close()
+        out_dig = tmp_path / "probe_dig_305.json"
+        p_dig = _run_cli("probe", "--pdf", str(dig_305), "--out", str(out_dig))
+        assert p_dig.returncode == 0, p_dig.stderr + p_dig.stdout
+        m_dig = json.loads(out_dig.read_text(encoding="utf-8"))
+        assert m_dig["text_health"]["classification"] == "digital_clean"
+        assert m_dig["full_visual_sweep_required"] is False
+        assert json.loads(p_dig.stdout)["full_visual_sweep_required"] is False
+
+
+
