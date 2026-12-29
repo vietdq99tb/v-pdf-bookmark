@@ -2860,3 +2860,551 @@ class TestV140ExemptBackMatterGapsAndMonotonicOrdering:
         assert env_a["audit_report"]["detected_ordering"] == "alphabetical"
         assert env_a["outline_document"]["ordering"] == "alphabetical"
 
+
+class TestV141Tilted2ColDotFolioAndWrapGuards:
+    """T003 (US1 / QA-024 / FR-001, FR-002, FR-003, FR-010, FR-011, SC-001)."""
+
+    def test_tilted_2col_toc_1to1_right_rail_pairing_and_tight_adjacent_rows(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+        from _pdf_probe import _parse_column_toc_lines, extract_tier2_printed_toc
+
+        # 1. End-to-end synthetic high-DPI 1576x2050 2-col ToC with 9-11pt vertical scan tilt,
+        #    single-dot folios (.46, .450, .454), and standalone letter header 'Y' above '1‐ Ý dĩ'.
+        pdf_path = tmp_path / "tilted_2col_high_dpi_toc.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 21):
+            pg = doc.new_page(width=1576, height=2050)
+            _insert_vn_text(pg, (120, 200), f"Thân bài chuyên luận cây thuốc trang {i}", fontsize=26)
+
+        toc_pg = doc.new_page(width=1576, height=2050)
+        _insert_vn_text(toc_pg, (580, 120), "MỤC LỤC", fontsize=36, bold=True)
+
+        # Left column (x0=100, folio rail x0=710), fontsize=22 -> row_tol ~= 6.16pt; tilt dy = +9..11pt!
+        left_items = [
+            ("14- Mạch môn đông", ".46", 9.5),
+            ("15- Mạn kinh tử", "58", 10.5),
+            ("51- Quyển bá xanh", ".450", -9.0),
+            ("52- Quyển bá hai dạng", ".454", 10.0),
+            ("53- Quế thanh", "462", 0.0),
+        ]
+        y = 260.0
+        for title, folio, dy in left_items:
+            _insert_vn_text(toc_pg, (100.0, y), title, fontsize=22)
+            _insert_vn_text(toc_pg, (710.0, y + dy), folio, fontsize=22)
+            y += 64.0
+
+        # Right column (x0=900, folio rail x0=1430): standalone 'Y' letter header + tilted folios
+        _insert_vn_text(toc_pg, (900.0, 260.0), "Y", fontsize=24, bold=True)
+        right_items = [
+            ("1- Ý dĩ", "1200", 10.0),
+            ("2- Yến mạch", "1215", -9.5),
+            ("3- Yến sào", "1230", 8.5),
+            ("4- Yêu cầu kiểm nghiệm", "1248", 0.0),
+        ]
+        y = 324.0
+        for title, folio, dy in right_items:
+            _insert_vn_text(toc_pg, (900.0, y), title, fontsize=22)
+            _insert_vn_text(toc_pg, (1430.0, y + dy), folio, fontsize=22)
+            y += 64.0
+
+        doc.save(str(pdf_path))
+        doc.close()
+
+        with pymupdf.open(str(pdf_path)) as d:
+            t2 = extract_tier2_printed_toc(d)
+
+        assert t2["location"] == "back"
+        assert t2["candidate_pages"] == [21]
+        expected_pairs = [
+            ("14- Mạch môn đông", "46"),
+            ("15- Mạn kinh tử", "58"),
+            ("51- Quyển bá xanh", "450"),
+            ("52- Quyển bá hai dạng", "454"),
+            ("53- Quế thanh", "462"),
+            ("1- Ý dĩ", "1200"),
+            ("2- Yến mạch", "1215"),
+            ("3- Yến sào", "1230"),
+            ("4- Yêu cầu kiểm nghiệm", "1248"),
+        ]
+        actual_pairs = [(ln["text"], ln["trailing_page"]) for ln in t2["lines"]]
+        assert actual_pairs == expected_pairs
+        # Temporary geometry keys MUST be stripped from returned dicts
+        expected_keys = {"page", "x0", "y0", "text", "trailing_page", "font_size", "is_bold"}
+        for ln in t2["lines"]:
+            assert set(ln.keys()) == expected_keys
+
+        # 2. Direct unit check on tight adjacent rows (11pt font, 14pt spacing):
+        #    - Already-paired row MUST NOT be overwritten
+        #    - Greedy 1-to-1 min mid_y_delta pairs two adjacent tilted folios cleanly without collision
+        #    - Distant orphan folio outside tilt_tol (> max(9.0, 0.55*11)=9.0) MUST NOT pair
+        def _mk(text: str, x0: float, y0: float, x1: float, y1: float, sz: float = 11.0) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                "text": text, "font_size": sz, "is_bold": False, "dir": (1.0, 0.0),
+            }
+
+        tight_frags = [
+            # Row 0: already paired straight row at y=100..111 (sets rail_x1=520)
+            _mk("1. Mục thẳng hàng A", 72.0, 100.0, 260.0, 111.0),
+            _mk("10", 500.0, 100.0, 520.0, 111.0),
+            # Row 1: unpaired title at y=116..127 with tilted folio "12" at y=122..133 (mid_y_delta=6.0 <= 9.0)
+            _mk("2. Mục nghiêng nhẹ B", 72.0, 116.0, 265.0, 127.0),
+            _mk("12", 500.0, 122.0, 520.0, 133.0),
+            # Row 2: unpaired title at y=134..145 with tilted folio ".14" at y=140..151 (mid_y_delta=6.0 <= 9.0)
+            _mk("3. Mục nghiêng nhẹ C", 72.0, 134.0, 265.0, 145.0),
+            _mk(".14", 498.0, 140.0, 520.0, 151.0),
+            # Row 3: unpaired title at y=200..211 with distant orphan folio "99" at y=225..236 (mid_y_delta=25.0 > 9.0)
+            _mk("4. Mục không có số trang gần", 72.0, 200.0, 280.0, 211.0),
+            _mk("99", 500.0, 225.0, 520.0, 236.0),
+        ]
+        parsed = _parse_column_toc_lines(tight_frags, page_num=1, page_height=842.0)
+        by_text = {ln["text"]: ln["trailing_page"] for ln in parsed}
+        assert by_text["1. Mục thẳng hàng A"] == "10"
+        assert by_text["2. Mục nghiêng nhẹ B"] == "12"
+        assert by_text["3. Mục nghiêng nhẹ C"] == "14"
+        assert by_text["4. Mục không có số trang gần"] is None
+        assert "99" not in by_text
+
+        # 3. Column where EVERY folio is tilted onto its own row -> rail_x1 MUST still be detected
+        #    from standalone right-half folio fragments (x0 >= col_min_x0 + 0.45 * col_span)
+        all_tilted = [
+            _mk("1. Cỏ tranh", 100.0, 100.0, 260.0, 122.0, sz=22.0),
+            _mk("12", 710.0, 110.0, 745.0, 132.0, sz=22.0),
+            _mk("2. Cỏ xước", 100.0, 164.0, 260.0, 186.0, sz=22.0),
+            _mk(".28", 705.0, 174.0, 745.0, 196.0, sz=22.0),
+            _mk("3. Cúc tần", 100.0, 228.0, 260.0, 250.0, sz=22.0),
+            _mk("44", 710.0, 238.0, 745.0, 260.0, sz=22.0),
+        ]
+        res_all_tilted = _parse_column_toc_lines(all_tilted, page_num=1, page_height=2050.0)
+        assert [(ln["text"], ln["trailing_page"]) for ln in res_all_tilted] == [
+            ("1. Cỏ tranh", "12"),
+            ("2. Cỏ xước", "28"),
+            ("3. Cúc tần", "44"),
+        ]
+
+    def test_single_dot_folio_normalization_1col_rail_guard_and_decimal_currency_initial_year_guards(
+        self,
+    ) -> None:
+        from _pdf_probe import (
+            _extract_folio_token,
+            _parse_column_toc_lines,
+            _split_column_fragments,
+        )
+
+        # _extract_folio_token unit checks
+        assert _extract_folio_token("46") == "46"
+        assert _extract_folio_token("iv") == "iv"
+        assert _extract_folio_token(".46") is None
+        assert _extract_folio_token(".46", allow_leading_dot=True) == "46"
+        assert _extract_folio_token(",450", allow_leading_dot=True) == "450"
+        assert _extract_folio_token("·454", allow_leading_dot=True) == "454"
+        assert _extract_folio_token(".iv", allow_leading_dot=True) == "iv"
+        assert _extract_folio_token("3.5", allow_leading_dot=True) is None
+
+        def _mk(text: str, x0: float, y0: float, x1: float, sz: float = 11.0) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y0 + sz,
+                "text": text, "font_size": sz, "is_bold": False, "dir": (1.0, 0.0),
+            }
+
+        # 2-fragment & 1-fragment single-dot folios (right rail at x1=520)
+        dot_frags = [
+            _mk("52‐ Quyển bá hai dạng", 72.0, 100.0, 320.0),
+            _mk(".454", 495.0, 100.0, 520.0),
+            _mk("Nhóm 2", 72.0, 130.0, 150.0),
+            _mk(".450", 495.0, 130.0, 520.0),
+            _mk("14‐ Mạch môn .46", 72.0, 160.0, 520.0),
+            _mk("Phần 2   .450", 72.0, 190.0, 520.0),
+            _mk("Lời nói đầu   .iv", 72.0, 220.0, 520.0),
+        ]
+        res_dot = _parse_column_toc_lines(dot_frags, page_num=1, page_height=842.0)
+        assert [(ln["text"], ln["trailing_page"]) for ln in res_dot] == [
+            ("52‐ Quyển bá hai dạng", "454"),
+            ("Nhóm 2", "450"),
+            ("14‐ Mạch môn", "46"),
+            ("Phần 2", "450"),
+            ("Lời nói đầu", "iv"),
+        ]
+
+        # Guards: decimal (3.5, Hệ số 3 .5), currency (USD .50, $ .50), percentage, initial (.L), year-range
+        guard_frags = [
+            _mk("Mục 3.5", 72.0, 100.0, 220.0),
+            _mk("Hệ số 3 .5", 72.0, 140.0, 240.0),
+            # 2-fragment off-rail close gap (< 20pt) bare-digit + ".5"
+            _mk("Hệ số 3", 72.0, 180.0, 140.0),
+            _mk(".5", 155.0, 180.0, 170.0),
+            _mk("Chi phí USD .50", 72.0, 220.0, 240.0),
+            _mk("Định mức $ .50", 72.0, 260.0, 240.0),
+            _mk("Nguyễn Văn .L", 72.0, 300.0, 240.0),
+            _mk("Kế hoạch 2025 - 2030", 72.0, 340.0, 280.0),
+        ]
+        res_guard = _parse_column_toc_lines(guard_frags, page_num=1, page_height=842.0)
+        assert all(ln["trailing_page"] is None for ln in res_guard), f"Unexpected split: {res_guard}"
+        guard_texts = [ln["text"] for ln in res_guard]
+        assert any("Mục 3.5" in t for t in guard_texts)
+        assert any("Hệ số 3 .5" in t for t in guard_texts)
+        assert any("USD .50" in t for t in guard_texts)
+        assert any("Nguyễn Văn .L" in t for t in guard_texts)
+        assert any("2025 - 2030" in t for t in guard_texts)
+
+        # 1-column ToC with single-dot right-aligned folio rail (.46, .120, .450...) MUST stay 1 column
+        one_col_dot_frags = []
+        for idx, tok in enumerate((".46", ".120", ".240", ".350", ".450", ".520")):
+            y0 = 120.0 + idx * 24.0
+            one_col_dot_frags.append(_mk(f"Chương {idx + 1}: Nội dung tổng quan", 60.0, y0, 230.0))
+            one_col_dot_frags.append(_mk(tok, 505.0, y0, 535.0))
+        cols = _split_column_fragments(one_col_dot_frags, 595.0)
+        assert len(cols) == 1
+
+    def test_pending_buf_wrap_stitching_guards_and_legitimate_wraps(self) -> None:
+        from _pdf_probe import _parse_column_toc_lines
+
+        def _mk(text: str, x0: float, y0: float, x1: float, sz: float = 11.0, bold: bool = False) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y0 + sz,
+                "text": text, "font_size": sz, "is_bold": bold, "dir": (1.0, 0.0),
+            }
+
+        frags = [
+            # Standalone single-letter header 'Y' directly above '1‐ Ý dĩ'
+            _mk("Y", 72.0, 100.0, 84.0, bold=True),
+            _mk("1‐ Ý dĩ", 72.0, 118.0, 160.0),
+            _mk("1200", 500.0, 118.0, 530.0),
+            # Standalone 'Vần Y' directly above '2‐ Yến mạch'
+            _mk("Vần Y", 72.0, 160.0, 115.0, bold=True),
+            _mk("2‐ Yến mạch", 72.0, 178.0, 190.0),
+            _mk("1215", 500.0, 178.0, 530.0),
+            # Unattached bare orphan folio far from any title (must NOT glue onto next row)
+            _mk("888", 72.0, 220.0, 100.0),
+            _mk("3‐ Yến sào", 72.0, 236.0, 180.0),
+            _mk("1230", 500.0, 236.0, 530.0),
+            # Consecutive numbered items where item 51 lost its page number -> MUST NOT merge with 52
+            _mk("51‐ Quyển bá xanh", 72.0, 280.0, 220.0),
+            _mk("52‐ Quyển bá hai dạng", 72.0, 298.0, 250.0),
+            _mk("454", 500.0, 298.0, 530.0),
+            # Consecutive structural headers where Chương 1 lost its page -> MUST NOT merge with Chương 2
+            _mk("Chương 1: Tổng quan", 72.0, 340.0, 220.0),
+            _mk("Chương 2: Thiết kế", 72.0, 358.0, 220.0),
+            _mk("15", 500.0, 358.0, 530.0),
+            # Legitimate multi-line wrap of numbered item -> MUST stitch cleanly!
+            _mk("12‐ Cây thuốc nam quý hiếm", 72.0, 410.0, 270.0),
+            _mk("vùng núi cao phía Bắc", 84.0, 428.0, 250.0),
+            _mk("145", 500.0, 428.0, 530.0),
+            # Legitimate multi-line wrap with year-range line -> MUST stitch cleanly!
+            _mk("Chiến lược phát triển giai đoạn", 72.0, 480.0, 270.0),
+            _mk("2025 - 2030 ... 18", 84.0, 498.0, 320.0),
+        ]
+        stitched = _parse_column_toc_lines(frags, page_num=1, page_height=842.0)
+        pairs = [(ln["text"], ln["trailing_page"]) for ln in stitched]
+
+        assert ("Y", None) in pairs
+        assert ("1‐ Ý dĩ", "1200") in pairs
+        assert not any("Y 1‐" in t for t, _ in pairs)
+        assert ("Vần Y", None) in pairs
+        assert ("2‐ Yến mạch", "1215") in pairs
+        assert not any("Vần Y 2‐" in t for t, _ in pairs)
+        assert ("3‐ Yến sào", "1230") in pairs
+        assert not any("888" in t for t, _ in pairs)
+        assert ("51‐ Quyển bá xanh", None) in pairs
+        assert ("52‐ Quyển bá hai dạng", "454") in pairs
+        assert not any("51‐" in t and "52‐" in t for t, _ in pairs)
+        assert ("Chương 1: Tổng quan", None) in pairs
+        assert ("Chương 2: Thiết kế", "15") in pairs
+        assert not any("Chương 1" in t and "Chương 2" in t for t, _ in pairs)
+        assert ("12‐ Cây thuốc nam quý hiếm vùng núi cao phía Bắc", "145") in pairs
+        assert ("Chiến lược phát triển giai đoạn 2025 - 2030", "18") in pairs
+
+    def test_ocr_chunk_worker_preserved_regex_exports_compatibility(self) -> None:
+        import ocr_chunk_worker
+        from _pdf_probe import (
+            _CURRENCY_PREFIX_END_RE,
+            _DECIMAL_PREFIX_END_RE,
+            _LEADER_PAGE_SPLIT_RE,
+            _PAGE_TOKEN_RE,
+            _PERCENT_OR_CURRENCY_TOK_RE,
+            _SPACED_PAGE_SPLIT_RE,
+            _TOC_HEADER_RE,
+            _YEAR_RANGE_RE,
+        )
+
+        # Exported regex constants consumed by ocr_chunk_worker MUST preserve exact v1.4.0 semantics
+        assert _PAGE_TOKEN_RE.match("454") is not None
+        assert _PAGE_TOKEN_RE.match(".454") is None
+        assert _LEADER_PAGE_SPLIT_RE.match("Mục 3.5") is None
+        assert _LEADER_PAGE_SPLIT_RE.match("Mục A ..... 12") is not None
+        assert _SPACED_PAGE_SPLIT_RE.match("Mục A   12") is not None
+        assert _YEAR_RANGE_RE.search("2025 - 2030") is not None
+        assert _CURRENCY_PREFIX_END_RE.search("Chi phí USD ") is not None
+        assert _DECIMAL_PREFIX_END_RE.search("3.") is not None
+        assert _PERCENT_OR_CURRENCY_TOK_RE.match("%") is not None
+        assert _TOC_HEADER_RE.match("MỤC LỤC") is not None
+
+        # ocr_chunk_worker caller compatibility
+        title, pg, _raw = ocr_chunk_worker._split_toc_row_title_and_page(
+            [
+                {"text": "Chương 1: Tổng quan", "x0": 80.0, "x1": 360.0},
+                {"text": "12", "x0": 620.0, "x1": 650.0},
+            ]
+        )
+        assert (title, pg) == ("Chương 1: Tổng quan", "12")
+        title_yr, pg_yr, _raw_yr = ocr_chunk_worker._split_toc_row_title_and_page(
+            [{"text": "Kế hoạch 2020 - 2025", "x0": 80.0, "x1": 400.0}]
+        )
+        assert (title_yr, pg_yr) == ("Kế hoạch 2020 - 2025", None)
+
+    def test_standalone_uppercase_roman_letter_headers_vs_right_rail_roman_folios(
+        self, tmp_path: Path
+    ) -> None:
+        """T018 (FR-003): Standalone uppercase Roman-letter headers (C, D, I, L, M, V, X)
+        not on the right rail MUST be preserved as standalone letter headers (never dropped as
+        orphan folios, never polluting folio_x1s or orphan_folio_indices), while genuine
+        right-rail Roman folios (lowercase and right-rail uppercase) still pair cleanly.
+        """
+        from _pdf_probe import _parse_column_toc_lines, extract_tier2_printed_toc
+        from conftest import _insert_vn_text
+
+        def _mk(text: str, x0: float, y0: float, x1: float, sz: float = 11.0, bold: bool = False) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y0 + sz,
+                "text": text, "font_size": sz, "is_bold": bold, "dir": (1.0, 0.0),
+            }
+
+        # 1. All 7 uppercase Roman-letter headers (left-aligned C/D/I/L/M and centered V/X)
+        #    alongside an established right rail at x1=530.0
+        frags_headers: list[dict] = []
+        y = 80.0
+        header_cases = [
+            ("C", 72.0, 86.0, "1‐ Cam thảo", "12"),
+            ("D", 72.0, 86.0, "1‐ Dành dành", "45"),
+            ("I", 72.0, 82.0, "1‐ Ích mẫu", "90"),
+            ("L", 72.0, 86.0, "1‐ Liên kiều", "130"),
+            ("M", 72.0, 88.0, "1‐ Mạch môn", "180"),
+            ("V", 290.0, 304.0, "1‐ Vông nem", "420"),
+            ("X", 290.0, 304.0, "1‐ Xuyên khung", "510"),
+        ]
+        for letter, lx0, lx1, item_title, folio in header_cases:
+            frags_headers.append(_mk(letter, lx0, y, lx1, bold=True))
+            frags_headers.append(_mk(item_title, 72.0, y + 18.0, 220.0))
+            frags_headers.append(_mk(folio, 505.0, y + 18.0, 530.0))
+            y += 56.0
+
+        res_headers = _parse_column_toc_lines(frags_headers, page_num=1, page_height=842.0)
+        pairs_headers = [(ln["text"], ln["trailing_page"]) for ln in res_headers]
+        for letter, _lx0, _lx1, item_title, folio in header_cases:
+            assert (letter, None) in pairs_headers, f"Missing standalone letter header {letter!r}: {pairs_headers}"
+            assert (item_title, folio) in pairs_headers
+            assert not any(t.startswith(f"{letter} 1‐") for t, _ in pairs_headers)
+
+        # 2. Centered M/V/X headers MUST NOT enter folio_x1s and hijack rail_x1 away from real right-rail folio
+        frags_no_hijack = [
+            _mk("M", 290.0, 100.0, 304.0, bold=True),
+            _mk("V", 290.0, 160.0, 304.0, bold=True),
+            _mk("X", 290.0, 220.0, 304.0, bold=True),
+            _mk("1‐ Mạch môn đông", 72.0, 240.0, 240.0),
+            _mk("12", 505.0, 246.0, 530.0),
+        ]
+        res_no_hijack = _parse_column_toc_lines(frags_no_hijack, page_num=1, page_height=842.0)
+        pairs_no_hijack = [(ln["text"], ln["trailing_page"]) for ln in res_no_hijack]
+        assert ("M", None) in pairs_no_hijack
+        assert ("V", None) in pairs_no_hijack
+        assert ("X", None) in pairs_no_hijack
+        assert ("1‐ Mạch môn đông", "12") in pairs_no_hijack
+
+        # 3. Centered uppercase Roman letter on its own row (delta 6.0 > row_tol 4.5, <= tilt_tol 9.0)
+        #    when rail_x1 is None MUST NOT enter orphan_folio_indices
+        frags_no_rail_letter = [
+            _mk("1‐ Mục không có số trang", 72.0, 100.0, 180.0),
+            _mk("M", 200.0, 106.0, 214.0, bold=True),
+        ]
+        res_no_rail = _parse_column_toc_lines(frags_no_rail_letter, page_num=1, page_height=842.0)
+        pairs_no_rail = [(ln["text"], ln["trailing_page"]) for ln in res_no_rail]
+        assert ("1‐ Mục không có số trang", None) in pairs_no_rail
+        assert ("M", None) in pairs_no_rail
+
+        # 4. Real right-rail Roman folios (lowercase i/v/x/iv/ix AND right-rail uppercase I/V/X on rail_x1)
+        #    MUST still pair cleanly in TiltedFolioPairCandidate, and unattached right-rail orphan I is dropped.
+        frags_roman_rail = [
+            # Straight rows establish rail_x1 = 520.0
+            _mk("Lời giới thiệu", 72.0, 100.0, 220.0),
+            _mk("II", 506.0, 100.0, 520.0),
+            _mk("Lời nói đầu", 72.0, 130.0, 220.0),
+            _mk("IV", 506.0, 130.0, 520.0),
+            # Tilted right-rail uppercase Roman folios V and X strictly aligned with rail_x1=520.0
+            _mk("Danh mục chữ viết tắt", 72.0, 160.0, 240.0),
+            _mk("V", 510.0, 166.0, 520.0),
+            _mk("Lời cảm ơn", 72.0, 190.0, 210.0),
+            _mk("X", 510.0, 196.0, 520.0),
+            # Tilted right-rail lowercase Roman folios v and ix
+            _mk("Tóm tắt", 72.0, 220.0, 200.0),
+            _mk("v", 511.0, 226.0, 520.0),
+            _mk("Mở đầu", 72.0, 250.0, 200.0),
+            _mk("ix", 508.0, 256.0, 520.0),
+            # Unattached right-rail orphan uppercase Roman folio far from any title -> dropped
+            _mk("I", 513.0, 340.0, 520.0),
+        ]
+        res_roman_rail = _parse_column_toc_lines(frags_roman_rail, page_num=1, page_height=842.0)
+        assert [(ln["text"], ln["trailing_page"]) for ln in res_roman_rail] == [
+            ("Lời giới thiệu", "II"),
+            ("Lời nói đầu", "IV"),
+            ("Danh mục chữ viết tắt", "V"),
+            ("Lời cảm ơn", "X"),
+            ("Tóm tắt", "v"),
+            ("Mở đầu", "ix"),
+        ]
+
+        # 5. All-tilted lowercase Roman column (i, v, x, iv) still establishes rail_x1 and pairs cleanly
+        frags_lower_roman = [
+            _mk("Lời tựa", 72.0, 100.0, 200.0),
+            _mk("i", 512.0, 106.0, 520.0),
+            _mk("Mở đầu", 72.0, 134.0, 200.0),
+            _mk("iv", 508.0, 140.0, 520.0),
+            _mk("Dẫn nhập", 72.0, 168.0, 200.0),
+            _mk("v", 511.0, 174.0, 520.0),
+            _mk("Tổng quan", 72.0, 202.0, 200.0),
+            _mk("x", 511.0, 208.0, 520.0),
+        ]
+        res_lower_roman = _parse_column_toc_lines(frags_lower_roman, page_num=1, page_height=842.0)
+        assert [(ln["text"], ln["trailing_page"]) for ln in res_lower_roman] == [
+            ("Lời tựa", "i"),
+            ("Mở đầu", "iv"),
+            ("Dẫn nhập", "v"),
+            ("Tổng quan", "x"),
+        ]
+
+        # 6. Synthetic PDF end-to-end check with standalone M and V headers above tilted entries
+        pdf_path = tmp_path / "roman_letter_headers_toc.pdf"
+        doc = pymupdf.open()
+        for i in range(1, 6):
+            pg = doc.new_page(width=595, height=842)
+            _insert_vn_text(pg, (72, 120), f"Nội dung trang {i}", fontsize=11)
+        toc_pg = doc[0]
+        _insert_vn_text(toc_pg, (230, 60), "MỤC LỤC", fontsize=16, bold=True)
+        _insert_vn_text(toc_pg, (72, 110), "M", fontsize=13, bold=True)
+        _insert_vn_text(toc_pg, (72, 130), "1- Mạch môn", fontsize=11)
+        _insert_vn_text(toc_pg, (505, 136), "2", fontsize=11)
+        _insert_vn_text(toc_pg, (280, 170), "V", fontsize=13, bold=True)
+        _insert_vn_text(toc_pg, (72, 190), "1- Vông nem", fontsize=11)
+        _insert_vn_text(toc_pg, (505, 196), "4", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        with pymupdf.open(str(pdf_path)) as d:
+            t2 = extract_tier2_printed_toc(d)
+        assert [(ln["text"], ln["trailing_page"]) for ln in t2["lines"]] == [
+            ("1- Mạch môn", "2"),
+            ("1- Vông nem", "4"),
+        ]
+
+    def test_orphan_folio_right_half_fallback_only_when_rail_x1_is_none(self) -> None:
+        """T019 (FR-002): Right-half x0 >= col_min_x0 + 0.55 * col_span fallback MUST trigger
+        strictly when rail_x1 is None; off-rail right-half numbers MUST NOT pair when rail_x1 is known.
+        """
+        from _pdf_probe import _parse_column_toc_lines
+
+        def _mk(text: str, x0: float, y0: float, x1: float, sz: float = 11.0) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y0 + sz,
+                "text": text, "font_size": sz, "is_bold": False, "dir": (1.0, 0.0),
+            }
+
+        # 1. rail_x1 IS known (established at x1=520.0 by rows 1 & 2):
+        #    An off-rail number at x0=360, x1=385 sits in the right half (>= 72 + 0.55*448 = 318.4)
+        #    and within tilt_tol (mid_y_delta=6.0 <= 9.0), BUT is 135pt away from rail_x1=520.0 -> MUST NOT pair!
+        frags_known_rail = [
+            _mk("1. Chương mở đầu", 72.0, 100.0, 240.0),
+            _mk("10", 500.0, 100.0, 520.0),
+            _mk("2. Phân tích số liệu", 72.0, 130.0, 240.0),
+            _mk("20", 500.0, 130.0, 520.0),
+            _mk("3. Mục thiếu số trang trên trục", 72.0, 160.0, 240.0),
+            _mk("77", 360.0, 166.0, 385.0),
+            # Meanwhile a genuine tilted folio ON rail_x1=520.0 MUST still pair cleanly
+            _mk("4. Mục nghiêng đúng trục", 72.0, 200.0, 240.0),
+            _mk("35", 500.0, 206.0, 520.0),
+        ]
+        res_known = _parse_column_toc_lines(frags_known_rail, page_num=1, page_height=842.0)
+        assert [(ln["text"], ln["trailing_page"]) for ln in res_known] == [
+            ("1. Chương mở đầu", "10"),
+            ("2. Phân tích số liệu", "20"),
+            ("3. Mục thiếu số trang trên trục", None),
+            ("4. Mục nghiêng đúng trục", "35"),
+        ]
+
+        # 2. rail_x1 IS None (only 1 folio fragment in the column -> len(folio_x1s) < 2):
+        #    Right-half tilted folio at x0=495 (>= 72 + 0.55*448 = 318.4) MUST still pair via fallback!
+        frags_no_rail = [
+            _mk("1. Mục duy nhất bị nghiêng", 72.0, 100.0, 240.0),
+            _mk("42", 495.0, 106.0, 520.0),
+        ]
+        res_no_rail = _parse_column_toc_lines(frags_no_rail, page_num=1, page_height=842.0)
+        assert [(ln["text"], ln["trailing_page"]) for ln in res_no_rail] == [
+            ("1. Mục duy nhất bị nghiêng", "42"),
+        ]
+
+        # 3. rail_x1 IS None and orphan number is in the LEFT half (< col_min_x0 + 0.55 * col_span):
+        #    MUST NOT pair with the title!
+        frags_no_rail_left = [
+            _mk("1. Mục có số ở nửa trái", 72.0, 100.0, 200.0),
+            _mk("88", 220.0, 106.0, 240.0),
+            _mk("Dòng rộng xác lập độ rộng cột mục lục", 72.0, 180.0, 520.0),
+        ]
+        res_left = _parse_column_toc_lines(frags_no_rail_left, page_num=1, page_height=842.0)
+        by_text_left = {ln["text"]: ln["trailing_page"] for ln in res_left}
+        assert by_text_left["1. Mục có số ở nửa trái"] is None
+
+    def test_year_range_anchored_in_is_new_numbered_or_structural_item(self) -> None:
+        """T020 (FR-003): _is_new_numbered_or_structural_item MUST anchor _YEAR_RANGE_RE with
+        .match(s) so numbered/structural items ending in a year range properly flush pending_buf,
+        while pure year-range wrap lines still stitch onto the preceding wrapped title.
+        """
+        from _pdf_probe import _is_new_numbered_or_structural_item, _parse_column_toc_lines
+
+        # Direct unit checks
+        assert _is_new_numbered_or_structural_item("2025 - 2030") is False
+        assert _is_new_numbered_or_structural_item("1995–2005") is False
+        assert _is_new_numbered_or_structural_item("2020 — 2025") is False
+        assert _is_new_numbered_or_structural_item("Chương 2: Chiến lược 2025 - 2030") is True
+        assert _is_new_numbered_or_structural_item("52‐ Kế hoạch 2025 - 2030") is True
+        assert _is_new_numbered_or_structural_item("2. Định hướng phát triển 2020–2025") is True
+        assert _is_new_numbered_or_structural_item("Phần 2: Tầm nhìn 2025 - 2035") is True
+        assert _is_new_numbered_or_structural_item("Chapter 3: Roadmap 2025 - 2030") is True
+
+        def _mk(text: str, x0: float, y0: float, x1: float, sz: float = 11.0) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y0 + sz,
+                "text": text, "font_size": sz, "is_bold": False, "dir": (1.0, 0.0),
+            }
+
+        frags = [
+            # Unpaired Chương 1 followed closely by Chương 2 ending in year range -> MUST NOT merge!
+            _mk("Chương 1: Tổng quan", 72.0, 100.0, 220.0),
+            _mk("Chương 2: Chiến lược 2025 - 2030", 72.0, 118.0, 290.0),
+            _mk("24", 505.0, 118.0, 530.0),
+            # Unpaired numbered item 51 followed closely by 52 ending in year range -> MUST NOT merge!
+            _mk("51‐ Báo cáo tổng kết", 72.0, 160.0, 220.0),
+            _mk("52‐ Kế hoạch 2025 - 2030", 72.0, 178.0, 260.0),
+            _mk("454", 500.0, 178.0, 530.0),
+            # Two consecutive unpaired structural items where second ends in year range -> MUST NOT merge!
+            _mk("Chương 3: Đánh giá", 72.0, 220.0, 220.0),
+            _mk("Chương 4: Giai đoạn 2025 - 2030", 72.0, 238.0, 290.0),
+            # Legitimate pure year-range wrap continuation -> MUST stitch cleanly!
+            _mk("Chiến lược phát triển giai đoạn", 72.0, 300.0, 270.0),
+            _mk("2025 - 2030", 84.0, 318.0, 180.0),
+            _mk("18", 505.0, 318.0, 530.0),
+        ]
+        stitched = _parse_column_toc_lines(frags, page_num=1, page_height=842.0)
+        pairs = [(ln["text"], ln["trailing_page"]) for ln in stitched]
+        assert ("Chương 1: Tổng quan", None) in pairs
+        assert ("Chương 2: Chiến lược 2025 - 2030", "24") in pairs
+        assert not any("Chương 1" in t and "Chương 2" in t for t, _ in pairs)
+        assert ("51‐ Báo cáo tổng kết", None) in pairs
+        assert ("52‐ Kế hoạch 2025 - 2030", "454") in pairs
+        assert not any("51‐" in t and "52‐" in t for t, _ in pairs)
+        assert ("Chương 3: Đánh giá", None) in pairs
+        assert ("Chương 4: Giai đoạn 2025 - 2030", None) in pairs
+        assert not any("Chương 3" in t and "Chương 4" in t for t, _ in pairs)
+        assert ("Chiến lược phát triển giai đoạn 2025 - 2030", "18") in pairs
+
+
+

@@ -42,6 +42,11 @@
 
 ---
 
+## Điểm mới trên `v1.4.1` (`QA-024`..`QA-026`, tương thích ngược `v1.4.0`)
+- **Khôi phục Mục lục `2` cột hơi nghiêng scan, số trang dính dấu chấm đơn & chốt chặn `pending_buf` (`QA-024`)**: Chuẩn hóa số trang dính dấu chấm/phẩy dẫn đơn (`.46`, `.450`, `.454`) trong `_extract_folio_token` và `_split_column_fragments` mà vẫn bảo toàn tuyệt đối số thập phân (`3.5`, `Hệ số 3 .5`), tiền tệ (`USD .50`), viết tắt tên (`.L`) và khoảng năm (`2025 - 2030`); bổ sung ghép cặp tham lam `1–1` số trang lề phải mồ côi theo tâm dọc kháng nghiêng `max(9 pt, 55% cỡ chữ)`; và khóa `pending_buf` không nuốt số trang trần, tiêu đề chữ cái vần đơn (`Y`, `Vần Y`) hay gộp hai mục đánh số/cấu trúc độc lập trong khi vẫn nối mượt tiêu đề dài xuống dòng hợp lệ.
+- **Tăng tốc tức thời hậu kiểm toàn cây bằng chỉ mục ngược toàn sách (`QA-025`)**: Lưu đệm ứng viên tiêu đề một lần theo từng trang (`_build_page_candidates_cache` với ngưỡng nối dòng tỷ lệ cỡ chữ `max(28 pt, 1.65 * cỡ chữ)`), lập chỉ mục ngược từ khóa bỏ dấu + 4-gram phủ toàn sách một lần duy nhất giới hạn `rest_pages` về tối đa `top-25` trang (dự phòng tuyến tính chỉ cho sách `<= 40` trang khi chỉ mục trống) giúp hậu kiểm sách nghìn trang hoàn tất trong vài giây (`< 25 ms`/mục trượt) mà vẫn bắt trọn `100%` mục lệch xa hàng trăm trang (`305 -> 1305`); miễn quét toàn sách cho nút vỏ cấu trúc tổng hợp (*Trang bìa*, *Vần A..Z*); và bổ sung đối chiếu tên lõi bỏ tiền tố số thứ tự trong `local_window` kèm xác nhận tiêu đề nổi bật cho tên lõi `<= 3` ký tự không dấu (`1. Và`, `145. Mí`, chống khớp nhầm từ `"và"` trong văn xuôi).
+- **Đồng bộ nhất quán cổng Xem trước cho PDF có lớp OCR ẩn (`QA-026`)**: Thống nhất tuyệt đối `SKILL.md` Mục 3 Bước 1 với Mục 4 Điều kiện 3 và Hiến chương `v1.4.0` Nguyên tắc III — luôn khóa 1-shot và hoàn tất hậu kiểm toàn cây `verify-anchors --outline` trước khi hiển thị bản Xem trước (Preview) chờ người dùng xác nhận ghi, bảo toàn `100%` lược đồ và đúng `13/13` tệp runtime.
+
 ## Điểm mới trên `v1.4.0` (`QA-018`..`QA-023`, tương thích ngược `v1.3.0`)
 - **Bảo toàn khoảng trắng khổ điểm ảnh cao & tách Mục lục 2 cột rãnh dọc động (`QA-018`, `QA-019`)**: Không bao giờ xóa span khoảng trắng, quy đổi ngưỡng lọc ký tự trang trí theo `max(36 pt, 4,5% chiều cao trang)`, tự tổng hợp dấu cách khe ngang qua `needs_gap_space` (bảo vệ dấu tiếng Việt xếp chồng), cắt đôi dòng xuyên rãnh cột (`gap_x >= max(24 pt, 1.65 * max_size)`), tự dò rãnh trắng dọc lệch tâm `[0.32W..0.68W]` kèm dung sai co giãn theo cỡ chữ, và bảo vệ Mục lục 1 cột có số trang căn phải (`right_page_token_ratio >= 0.70`).
 - **Tăng tốc 23x+ đọc chữ, trích lười `verify-anchors` & chỉ mục `O(N)` hậu kiểm toàn cây (`QA-020`)**: Tắt `TEXT_PRESERVE_IMAGES` trên mọi lệnh `page.get_text("dict", ...)` (`TEXT_DICT_NO_IMAGES_FLAGS`), bổ sung trích lười 2 pha theo cửa sổ mốc (`pages_extracted`, `lazy_fallback_triggered`) trong `verify-anchors --anchors`, tối ưu `_detect_sliding_window_chrome` bằng `bisect` (`O(N log N)`), và dùng chỉ mục từ khóa đảo ngược trong `_identify_outline_toc_pages` cho `verify-anchors --outline`.
@@ -117,7 +122,7 @@ v-pdf-bookmark/
 ├── SKILL.md                       # Runbook skill đa tác nhân & rào chắn chống Prompt Injection
 ├── agents/
 │   └── openai.yaml                # Tệp khai báo siêu dữ liệu đa tác nhân (tổng 13 tệp runtime)
-├── pyproject.toml                 # Cấu hình phụ thuộc cốt lõi & phát triển (v1.4.0)
+├── pyproject.toml                 # Cấu hình phụ thuộc cốt lõi & phát triển (v1.4.1)
 ├── scripts/
 │   ├── vpdf_bookmark.py           # Điểm vào CLI thống nhất PEP 723 (probe, inspect-toc, render-pages, verify-anchors, stitch-chunks, sort-outline, apply)
 │   ├── _vn_encoding.py            # Giải mã TCVN3/VNI theo span, chuẩn hóa NFC, sắp xếp từ điển tiếng Việt, thử lại khóa thoáng qua & TextLayerHealth

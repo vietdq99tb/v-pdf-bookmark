@@ -37,6 +37,215 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _ATTRIBUTION_RE = re.compile(
     r"(?:\([^()]{2,50}(?:19|20)\d{2}[^()]*\)|\s+\([^()]{3,50}\)\s*$)"
 )
+_SYNTHETIC_STRUCTURAL_TITLE_RE = re.compile(
+    r"^\s*(?:trang\s+bìa|bìa(?:\s+(?:trước|sau|lót|gấp))?|cover|front\s+cover|back\s+cover|"
+    r"vần\s+[A-ZĂÂĐÊÔƠƯ](?:[\s,/\-]+[A-ZĂÂĐÊÔƠƯ])*)\s*$",
+    re.IGNORECASE,
+)
+_CATALOG_PREFIX_RE = re.compile(r"^\s*\d{1,4}\s*[.\-‐–—)]\s+(.+?)\s*$")
+
+
+def _covering_fourgrams(fold: str) -> list[str]:
+    """Return greedy covering 4-grams of a folded string so any >=55% substring match
+    shares at least one 4-gram (shared by _identify_outline_toc_pages and global outline index).
+    """
+    q_len = len(fold)
+    if q_len < 4:
+        return []
+    min_sub = max(4, int(math.ceil(0.55 * q_len)))
+    out: list[str] = []
+    p = 0
+    max_p = q_len - min_sub
+    while p <= max_p:
+        j = min(q_len - 4, p + min_sub - 4)
+        out.append(fold[j : j + 4])
+        p = j + 1
+    return out
+
+
+def _build_single_page_candidates(
+    pnum: int,
+    frags: list[dict[str, Any]],
+    chrome_set: set[tuple[int, int]],
+) -> list[tuple[str, int, float, bool, bool, int]]:
+    """Build single-line, 2-line, and 3-line wrapped CachedPageHeadingCandidate tuples for one page
+    with font-scaled vertical wrap join tolerance max(28.0, max_sz * 1.65) (FR-004).
+    """
+    if not frags:
+        return []
+    indexed = sorted(enumerate(frags), key=lambda pair: (round(pair[1]["y0"], 1), round(pair[1]["x0"], 1)))
+    top_indexed = indexed[:30]
+    peer_counts: dict[int, int] = {}
+    for fi, fr in top_indexed:
+        peer_counts[fi] = sum(
+            1
+            for oi, ofr in indexed
+            if oi != fi
+            and abs(ofr["y0"] - fr["y0"]) <= 3.0
+            and max(fr["x0"] - ofr["x1"], ofr["x0"] - fr["x1"]) >= 18.0
+        )
+
+    cands: list[tuple[str, int, float, bool, bool, int]] = []
+    n_top = len(top_indexed)
+    for pos in range(n_top):
+        fi, fr = top_indexed[pos]
+        sz1 = float(fr["font_size"])
+        is_ch = (pnum, fi) in chrome_set
+        cands.append((fr["text"], pos, sz1, bool(fr["is_bold"]), is_ch, peer_counts[fi]))
+        if pos + 1 < n_top:
+            fi2, fr2 = top_indexed[pos + 1]
+            sz2 = float(fr2["font_size"])
+            max_sz12 = max(sz1, sz2)
+            dy12 = fr2["y0"] - fr["y1"]
+            if -4.0 <= dy12 <= max(28.0, max_sz12 * 1.65):
+                txt12 = f"{fr['text']} {fr2['text']}"
+                ch12 = is_ch and ((pnum, fi2) in chrome_set)
+                cands.append(
+                    (
+                        txt12,
+                        pos,
+                        max_sz12,
+                        bool(fr["is_bold"] or fr2["is_bold"]),
+                        ch12,
+                        min(peer_counts[fi], peer_counts[fi2]),
+                    )
+                )
+                if pos + 2 < n_top:
+                    fi3, fr3 = top_indexed[pos + 2]
+                    sz3 = float(fr3["font_size"])
+                    dy23 = fr3["y0"] - fr2["y1"]
+                    if -4.0 <= dy23 <= max(28.0, max(sz2, sz3) * 1.65):
+                        txt123 = f"{txt12} {fr3['text']}"
+                        ch123 = ch12 and ((pnum, fi3) in chrome_set)
+                        cands.append(
+                            (
+                                txt123,
+                                pos,
+                                max(max_sz12, sz3),
+                                bool(fr["is_bold"] or fr2["is_bold"] or fr3["is_bold"]),
+                                ch123,
+                                min(peer_counts[fi], peer_counts[fi2], peer_counts[fi3]),
+                            )
+                        )
+    return cands
+
+
+def _build_page_candidates_cache(
+    page_frags: dict[int, tuple[float, list[dict[str, Any]]]],
+    chrome_positions: set[tuple[int, int]] | None = None,
+) -> dict[int, list[tuple[str, int, float, bool, bool, int]]]:
+    """Precompute CachedPageHeadingCandidate lists once per extracted page (FR-004)."""
+    chrome_set = chrome_positions or set()
+    return {
+        pnum: _build_single_page_candidates(pnum, frags, chrome_set)
+        for pnum, (_h, frags) in page_frags.items()
+    }
+
+
+def _build_outline_page_search_index(
+    page_cands_cache: dict[int, list[tuple[str, int, float, bool, bool, int]]],
+    page_texts: dict[int, list[str]],
+    *,
+    top_k_limit: int = 25,
+) -> dict[str, Any]:
+    """Build a one-time global inverted index (diacritic-folded tokens + 4-grams) over
+    non-chrome, non-dot-leader page candidates to accelerate rest_pages fallback (FR-005).
+    """
+    token_to_pages: dict[str, set[int]] = {}
+    fourgram_to_pages: dict[str, set[int]] = {}
+    limit = max(1, int(top_k_limit))
+
+    all_pnums = sorted(set(page_cands_cache.keys()) | set(page_texts.keys()))
+    for pnum in all_pnums:
+        page_tokens: set[str] = set()
+        page_4grams: set[str] = set()
+        cands = page_cands_cache.get(pnum)
+        if cands:
+            pos_seen: dict[int, int] = {}
+            for cand_txt, pos_idx, _max_sz, _is_bld, is_ch, _p_cnt in cands:
+                if is_ch or _DOT_LEADER_RE.search(cand_txt):
+                    continue
+                cnt = pos_seen.get(pos_idx, 0) + 1
+                pos_seen[pos_idx] = cnt
+                page_tokens.update(_normalize_match_tokens(cand_txt))
+                if cnt <= 2:
+                    cf = strip_vietnamese_diacritics(clean_title(cand_txt))[:120]
+                    if len(cf) >= 4:
+                        for k in range(len(cf) - 3):
+                            page_4grams.add(cf[k : k + 4])
+        else:
+            for ln in page_texts.get(pnum, [])[:25]:
+                if _DOT_LEADER_RE.search(ln):
+                    continue
+                page_tokens.update(_normalize_match_tokens(ln))
+                cf = strip_vietnamese_diacritics(clean_title(ln))[:120]
+                if len(cf) >= 4:
+                    for k in range(len(cf) - 3):
+                        page_4grams.add(cf[k : k + 4])
+
+        for tok in page_tokens:
+            token_to_pages.setdefault(tok, set()).add(pnum)
+        for g in page_4grams:
+            fourgram_to_pages.setdefault(g, set()).add(pnum)
+
+    return {
+        "token_to_pages": token_to_pages,
+        "fourgram_to_pages": fourgram_to_pages,
+        "top_k_limit": limit,
+    }
+
+
+def _select_indexed_rest_pages(
+    queries: Sequence[str],
+    index: dict[str, Any],
+    excluded_pages: set[int],
+    page_count: int,
+    *,
+    preferred_page: int | None = None,
+    top_k: int | None = None,
+) -> list[int]:
+    """Select at most top_k candidate pages outside searched windows via the global inverted index,
+    preserving a <=40-page empty-index safety fallback (FR-005).
+    """
+    limit = max(1, int(top_k if top_k is not None else index.get("top_k_limit", 25)))
+    token_to_pages: dict[str, set[int]] = index.get("token_to_pages") or {}
+    fourgram_to_pages: dict[str, set[int]] = index.get("fourgram_to_pages") or {}
+
+    scores: Counter[int] = Counter()
+    seen_toks: set[str] = set()
+    seen_grams: set[str] = set()
+    for q in queries:
+        q_clean = clean_title(q)
+        if not q_clean:
+            continue
+        for tok in set(_normalize_match_tokens(q_clean)):
+            if tok in seen_toks:
+                continue
+            seen_toks.add(tok)
+            pgs = token_to_pages.get(tok)
+            if pgs:
+                for p in pgs:
+                    if p not in excluded_pages:
+                        scores[p] += 2
+        q_fold = strip_vietnamese_diacritics(q_clean)
+        for g in _covering_fourgrams(q_fold):
+            if g in seen_grams:
+                continue
+            seen_grams.add(g)
+            pgs = fourgram_to_pages.get(g)
+            if pgs:
+                for p in pgs:
+                    if p not in excluded_pages:
+                        scores[p] += 1
+
+    if not scores:
+        if page_count <= 40:
+            return [p for p in range(1, page_count + 1) if p not in excluded_pages]
+        return []
+
+    pref = preferred_page if preferred_page is not None else 0
+    ranked = sorted(scores.keys(), key=lambda p: (-scores[p], abs(p - pref), p))
+    return ranked[:limit]
 
 
 def _normalize_match_tokens(text: str) -> list[str]:
@@ -136,9 +345,12 @@ def _best_page_match(
     chrome_positions: set[tuple[int, int]] | None = None,
     modal_body_size: float = 11.0,
     page_labels_map: dict[int, str] | None = None,
+    page_cands_cache: dict[int, list[tuple[str, int, float, bool, bool, int]]] | None = None,
+    require_heading_corroboration: bool = False,
 ) -> tuple[int | None, float, bool]:
     """Find the best matching body page using multi-signal scoring (2-3 line wraps,
-    displayHeading boost, auxiliary /PageLabels corroboration, attribution/table/chrome penalties).
+    displayHeading boost, auxiliary /PageLabels corroboration, attribution/table/chrome penalties,
+    optional precomputed page_cands_cache, and short-core heading corroboration).
     """
     best_page: int | None = None
     best_rank = 0.0
@@ -146,7 +358,10 @@ def _best_page_match(
     best_label_corr = False
     best_dist = 10**9
 
-    query_has_parens = clean_title(title).endswith(")")
+    clean_q = clean_title(title)
+    query_has_parens = clean_q.endswith(")")
+    q_fold = strip_vietnamese_diacritics(clean_q) if require_heading_corroboration else ""
+    q_tok_set = set(_normalize_match_tokens(clean_q)) if require_heading_corroboration else set()
     chrome_set = chrome_positions or set()
     labels_map = page_labels_map or {}
     printed_norm = printed_raw.strip().lower()
@@ -159,64 +374,43 @@ def _best_page_match(
         page_best_rank = 0.0
         page_best_sim = 0.0
 
-        if page_frags is not None and pnum in page_frags:
-            _h, frags = page_frags[pnum]
-            if not frags:
+        use_frags = (page_cands_cache is not None and pnum in page_cands_cache) or (
+            page_frags is not None and pnum in page_frags
+        )
+        if use_frags:
+            if page_cands_cache is not None and pnum in page_cands_cache:
+                cands = page_cands_cache[pnum]
+            else:
+                assert page_frags is not None
+                _h, frags = page_frags[pnum]
+                cands = _build_single_page_candidates(pnum, frags, chrome_set)
+                if page_cands_cache is not None:
+                    page_cands_cache[pnum] = cands
+            if not cands:
                 continue
-            indexed = sorted(enumerate(frags), key=lambda pair: (round(pair[1]["y0"], 1), round(pair[1]["x0"], 1)))
-            top_indexed = indexed[:30]
-            # Precompute horizontal table-row peer counts on this page
-            peer_counts: dict[int, int] = {}
-            for fi, fr in top_indexed:
-                peer_counts[fi] = sum(
-                    1
-                    for oi, ofr in indexed
-                    if oi != fi
-                    and abs(ofr["y0"] - fr["y0"]) <= 3.0
-                    and max(fr["x0"] - ofr["x1"], ofr["x0"] - fr["x1"]) >= 18.0
-                )
-
-            # Build single-line + 2-line + 3-line wrapped candidates
-            cands: list[tuple[str, int, float, bool, bool, int]] = []
-            n_top = len(top_indexed)
-            for pos in range(n_top):
-                fi, fr = top_indexed[pos]
-                is_ch = (pnum, fi) in chrome_set
-                cands.append((fr["text"], pos, float(fr["font_size"]), bool(fr["is_bold"]), is_ch, peer_counts[fi]))
-                if pos + 1 < n_top:
-                    fi2, fr2 = top_indexed[pos + 1]
-                    dy12 = fr2["y0"] - fr["y1"]
-                    if -4.0 <= dy12 <= 28.0:
-                        txt12 = f"{fr['text']} {fr2['text']}"
-                        ch12 = is_ch and ((pnum, fi2) in chrome_set)
-                        cands.append(
-                            (
-                                txt12,
-                                pos,
-                                max(float(fr["font_size"]), float(fr2["font_size"])),
-                                bool(fr["is_bold"] or fr2["is_bold"]),
-                                ch12,
-                                min(peer_counts[fi], peer_counts[fi2]),
-                            )
-                        )
-                        if pos + 2 < n_top:
-                            fi3, fr3 = top_indexed[pos + 2]
-                            dy23 = fr3["y0"] - fr2["y1"]
-                            if -4.0 <= dy23 <= 28.0:
-                                txt123 = f"{txt12} {fr3['text']}"
-                                ch123 = ch12 and ((pnum, fi3) in chrome_set)
-                                cands.append(
-                                    (
-                                        txt123,
-                                        pos,
-                                        max(float(fr["font_size"]), float(fr2["font_size"]), float(fr3["font_size"])),
-                                        bool(fr["is_bold"] or fr2["is_bold"] or fr3["is_bold"]),
-                                        ch123,
-                                        min(peer_counts[fi], peer_counts[fi2], peer_counts[fi3]),
-                                    )
-                                )
 
             for cand_txt, pos_idx, max_sz, is_bld, is_ch, p_cnt in cands:
+                if require_heading_corroboration:
+                    if _DOT_LEADER_RE.search(cand_txt):
+                        continue
+                    c_clean = clean_title(cand_txt)
+                    c_fold = strip_vietnamese_diacritics(c_clean)
+                    c_toks = _normalize_match_tokens(c_clean)
+                    is_exact_line = bool(q_fold and c_fold == q_fold)
+                    is_short_heading_match = is_exact_line or (
+                        len(c_toks) <= 3 and bool(q_tok_set) and q_tok_set <= set(c_toks)
+                    )
+                    if not is_short_heading_match:
+                        continue
+                    has_heading_signal = (
+                        (max_sz >= 1.15 * modal_body_size)
+                        or (is_bld and max_sz >= modal_body_size)
+                        or (pos_idx < 5)
+                        or is_exact_line
+                    )
+                    if not has_heading_signal:
+                        continue
+
                 base_sim = _line_similarity(title, cand_txt)
                 if base_sim < 0.65:
                     continue
@@ -242,6 +436,18 @@ def _best_page_match(
             if not lines:
                 continue
             for idx, ln in enumerate(lines[:25]):
+                if require_heading_corroboration:
+                    if _DOT_LEADER_RE.search(ln):
+                        continue
+                    c_clean = clean_title(ln)
+                    c_fold = strip_vietnamese_diacritics(c_clean)
+                    c_toks = _normalize_match_tokens(c_clean)
+                    is_exact_line = bool(q_fold and c_fold == q_fold)
+                    if not (
+                        is_exact_line
+                        or (idx < 5 and len(c_toks) <= 3 and bool(q_tok_set) and q_tok_set <= set(c_toks))
+                    ):
+                        continue
                 base_sim = _line_similarity(title, ln)
                 if base_sim < 0.65:
                     continue
@@ -344,6 +550,7 @@ def verify_anchors(
     # Pass 1: lazy window-first extraction around numbered anchors
     _ensure_pages(sorted(pass1_pages))
     chrome_positions, modal_body_size, toc_pages = _compute_stats()
+    page_cands_cache: dict[int, list[tuple[str, int, float, bool, bool, int]]] = {}
     all_pages = list(range(1, page_count + 1))
 
     prelim: list[dict[str, Any]] = []
@@ -355,6 +562,7 @@ def verify_anchors(
             "chrome_positions": chrome_positions,
             "modal_body_size": modal_body_size,
             "page_labels_map": page_labels_map,
+            "page_cands_cache": page_cands_cache,
         }
         if arabic_val is not None:
             lo = max(1, arabic_val - window)
@@ -394,6 +602,7 @@ def verify_anchors(
         lazy_fallback_triggered = True
         _ensure_pages(all_pages)
         chrome_positions, modal_body_size, toc_pages = _compute_stats()
+        page_cands_cache = {}
         prelim = []
         for title, printed_raw, roman_val, arabic_val in parsed_anchors:
             match_kw = {
@@ -402,6 +611,7 @@ def verify_anchors(
                 "chrome_positions": chrome_positions,
                 "modal_body_size": modal_body_size,
                 "page_labels_map": page_labels_map,
+                "page_cands_cache": page_cands_cache,
             }
             if arabic_val is not None:
                 lo = max(1, arabic_val - window)
@@ -455,6 +665,7 @@ def verify_anchors(
                 "chrome_positions": chrome_positions,
                 "modal_body_size": modal_body_size,
                 "page_labels_map": page_labels_map,
+                "page_cands_cache": page_cands_cache,
             }
             if arabic_val is not None:
                 mp, sim, lc = _best_page_match(
@@ -712,18 +923,8 @@ def _identify_outline_toc_pages(
         distinct_entries.append((ct, int(entry.get("page", 1)), min_hits, fold))
         for tok in toks:
             token_to_entries.setdefault(tok, []).append(e_idx)
-        q_len = len(fold)
-        if q_len >= 4:
-            # Any substring of `fold` of length >= m = max(4, ceil(0.55 * q_len))
-            # (and `fold` itself as a substring of a longer line) MUST contain at least
-            # one of these greedy covering 4-grams.
-            min_sub = max(4, int(math.ceil(0.55 * q_len)))
-            p = 0
-            max_p = q_len - min_sub
-            while p <= max_p:
-                j = min(q_len - 4, p + min_sub - 4)
-                substr_4gram_to_entries.setdefault(fold[j : j + 4], []).append(e_idx)
-                p = j + 1
+        for g in _covering_fourgrams(fold):
+            substr_4gram_to_entries.setdefault(g, []).append(e_idx)
 
     for pnum, lines in page_texts.items():
         if any(_TOC_HEADER_RE.match(ln) for ln in lines[:4]):
@@ -848,7 +1049,8 @@ def verify_outline_entries(
     modal_body_size = size_weights.most_common(1)[0][0] if size_weights else 11.0
 
     toc_pages = _identify_outline_toc_pages(page_texts, entries, local_window=loc_w)
-    all_pages = list(range(1, page_count + 1))
+    page_cands_cache = _build_page_candidates_cache(page_frags, chrome_positions)
+    search_index = _build_outline_page_search_index(page_cands_cache, page_texts)
 
     entry_results: list[dict[str, Any]] = []
     anomalies: list[str] = []
@@ -859,19 +1061,36 @@ def verify_outline_entries(
 
     for idx, entry in enumerate(entries):
         orig_title = str(entry["title"])
+        clean_orig = clean_title(orig_title)
         lvl = int(entry["level"])
         expected_page = int(entry["page"])
         printed_page = entry.get("printed_page")
         printed_raw = str(printed_page).strip() if isinstance(printed_page, str) else ""
 
+        # OutlineEntryMatchProfile classification (FR-006, FR-007)
+        is_synthetic_structural = bool(_SYNTHETIC_STRUCTURAL_TITLE_RE.match(clean_orig))
+        catalog_core_title: str | None = None
+        folded_core = ""
+        m_cat = _CATALOG_PREFIX_RE.match(clean_orig)
+        if m_cat:
+            cand_core = clean_title(m_cat.group(1))
+            if len(cand_core) >= 2:
+                catalog_core_title = cand_core
+                folded_core = strip_vietnamese_diacritics(cand_core)
+        requires_heading_corroboration = bool(
+            catalog_core_title is not None and len(folded_core) <= 3
+        )
+        allow_core_distant = bool(catalog_core_title is not None and len(folded_core) >= 4)
+
         # Allow explicit ToC/Index bookmark entries (e.g. "Mục lục") to match their own header page
-        entry_toc_excl = set() if _TOC_HEADER_RE.match(clean_title(orig_title)) else toc_pages
+        entry_toc_excl = set() if _TOC_HEADER_RE.match(clean_orig) else toc_pages
         match_kw = {
             "printed_raw": printed_raw,
             "page_frags": page_frags,
             "chrome_positions": chrome_positions,
             "modal_body_size": modal_body_size,
             "page_labels_map": page_labels_map,
+            "page_cands_cache": page_cands_cache,
         }
 
         lo = max(1, expected_page - loc_w)
@@ -885,6 +1104,16 @@ def verify_outline_entries(
             preferred_page=expected_page,
             **match_kw,
         )
+        if matched_page is None and catalog_core_title is not None:
+            matched_page, sim, label_corr = _best_page_match(
+                catalog_core_title,
+                page_texts,
+                entry_toc_excl,
+                local_pages,
+                preferred_page=expected_page,
+                require_heading_corroboration=requires_heading_corroboration,
+                **match_kw,
+            )
 
         if matched_page is not None:
             drift = int(matched_page) - expected_page
@@ -903,30 +1132,59 @@ def verify_outline_entries(
                 )
                 anomalies.append(warning)
         else:
-            local_set = set(local_pages)
-            w_lo = max(1, expected_page - wide_w)
-            w_hi = min(page_count, expected_page + wide_w)
-            wide_pages = [p for p in range(w_lo, w_hi + 1) if p not in local_set]
-            matched_page, sim, label_corr = _best_page_match(
-                orig_title,
-                page_texts,
-                entry_toc_excl,
-                wide_pages,
-                preferred_page=expected_page,
-                **match_kw,
-            )
-            if matched_page is None:
-                searched_set = local_set | set(wide_pages)
-                rest_pages = [p for p in all_pages if p not in searched_set]
-                if rest_pages:
+            if not is_synthetic_structural:
+                local_set = set(local_pages)
+                w_lo = max(1, expected_page - wide_w)
+                w_hi = min(page_count, expected_page + wide_w)
+                wide_pages = [p for p in range(w_lo, w_hi + 1) if p not in local_set]
+                if wide_pages:
                     matched_page, sim, label_corr = _best_page_match(
                         orig_title,
                         page_texts,
                         entry_toc_excl,
-                        rest_pages,
+                        wide_pages,
                         preferred_page=expected_page,
                         **match_kw,
                     )
+                    if matched_page is None and allow_core_distant and catalog_core_title is not None:
+                        matched_page, sim, label_corr = _best_page_match(
+                            catalog_core_title,
+                            page_texts,
+                            entry_toc_excl,
+                            wide_pages,
+                            preferred_page=expected_page,
+                            **match_kw,
+                        )
+                if matched_page is None:
+                    searched_set = local_set | set(wide_pages) | entry_toc_excl
+                    rest_queries = [orig_title]
+                    if allow_core_distant and catalog_core_title is not None:
+                        rest_queries.append(catalog_core_title)
+                    rest_pages = _select_indexed_rest_pages(
+                        rest_queries,
+                        search_index,
+                        searched_set,
+                        page_count,
+                        preferred_page=expected_page,
+                    )
+                    if rest_pages:
+                        matched_page, sim, label_corr = _best_page_match(
+                            orig_title,
+                            page_texts,
+                            entry_toc_excl,
+                            rest_pages,
+                            preferred_page=expected_page,
+                            **match_kw,
+                        )
+                        if matched_page is None and allow_core_distant and catalog_core_title is not None:
+                            matched_page, sim, label_corr = _best_page_match(
+                                catalog_core_title,
+                                page_texts,
+                                entry_toc_excl,
+                                rest_pages,
+                                preferred_page=expected_page,
+                                **match_kw,
+                            )
 
             if matched_page is not None:
                 drift = int(matched_page) - expected_page

@@ -2183,3 +2183,428 @@ class TestV140LazyAnchorsAndIndexedOutlineVerify:
         assert ar_res["similarity"] >= 0.72
 
 
+class TestV141GlobalInvertedIndexCachedCandidatesAndCatalogCore:
+    """T007 (US2 / QA-025 / FR-004, FR-005, FR-006, FR-007, FR-010, FR-011, SC-002, SC-003, SC-004)."""
+
+    def test_precomputed_page_candidates_cache_parity_and_high_dpi_wrap_scaling(self) -> None:
+        from _chunk_stitcher import _best_page_match, _build_page_candidates_cache
+
+        def _mk(text: str, x0: float, y0: float, x1: float, y1: float, sz: float, bold: bool = False) -> dict:
+            return {
+                "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                "text": text, "font_size": sz, "is_bold": bold, "dir": (1.0, 0.0),
+            }
+
+        # Page 1: standard 11pt with chrome header, 3-line wrapped heading, and 3-column table row
+        # Page 2: high-DPI 1576x2050 page with 32pt wrapped heading whose line gap dy=42pt (>28pt old limit!)
+        page_frags = {
+            1: (
+                842.0,
+                [
+                    _mk("Tiêu đề chạy lặp lại", 72.0, 30.0, 260.0, 40.0, 10.0, False),
+                    _mk("Chương 1: Kiến trúc", 72.0, 90.0, 240.0, 106.0, 16.0, True),
+                    _mk("Phân tán Đa tầng", 72.0, 112.0, 220.0, 128.0, 16.0, True),
+                    _mk("trong Hệ thống Lớn", 72.0, 134.0, 230.0, 150.0, 16.0, True),
+                    _mk("Cột A", 72.0, 300.0, 120.0, 312.0, 11.0, False),
+                    _mk("Cột B", 220.0, 300.0, 270.0, 312.0, 11.0, False),
+                    _mk("Cột C", 370.0, 300.0, 420.0, 312.0, 11.0, False),
+                ],
+            ),
+            2: (
+                2050.0,
+                [
+                    _mk("Chuyên luận Cây Bạch Truật", 120.0, 150.0, 720.0, 184.0, 32.0, True),
+                    _mk("Vùng Núi Cao Miền Bắc", 120.0, 226.0, 680.0, 260.0, 32.0, True),
+                    _mk("Việt Nam Cổ Truyền", 120.0, 302.0, 640.0, 336.0, 32.0, True),
+                ],
+            ),
+        }
+        page_texts = {
+            pnum: [f["text"] for f in frags]
+            for pnum, (_h, frags) in page_frags.items()
+        }
+        chrome_positions = {(1, 0)}
+
+        cache = _build_page_candidates_cache(page_frags, chrome_positions)
+        assert set(cache.keys()) == {1, 2}
+
+        # Verify CachedPageHeadingCandidate 6-tuple invariants on page 1
+        p1_cands = cache[1]
+        assert any(
+            txt == "Chương 1: Kiến trúc Phân tán Đa tầng trong Hệ thống Lớn"
+            and pos_idx == 1
+            and max_sz == 16.0
+            and is_bld is True
+            and is_ch is False
+            and p_cnt == 0
+            for (txt, pos_idx, max_sz, is_bld, is_ch, p_cnt) in p1_cands
+        )
+        assert any(txt == "Tiêu đề chạy lặp lại" and is_ch is True for (txt, _, _, _, is_ch, _) in p1_cands)
+        assert any(txt == "Cột A" and p_cnt >= 2 for (txt, _, _, _, _, p_cnt) in p1_cands)
+
+        # Verify font-scaled wrap join on high-DPI page 2 (dy = 42.0 <= max(28.0, 32.0*1.65) = 52.8)
+        p2_texts = [c[0] for c in cache[2]]
+        assert "Chuyên luận Cây Bạch Truật Vùng Núi Cao Miền Bắc" in p2_texts
+        assert "Chuyên luận Cây Bạch Truật Vùng Núi Cao Miền Bắc Việt Nam Cổ Truyền" in p2_texts
+
+        # Backward-compatible direct _best_page_match (without cache) == cached _best_page_match
+        for query in (
+            "Chương 1: Kiến trúc Phân tán Đa tầng trong Hệ thống Lớn",
+            "Chuyên luận Cây Bạch Truật Vùng Núi Cao Miền Bắc Việt Nam Cổ Truyền",
+        ):
+            direct_res = _best_page_match(
+                query,
+                page_texts,
+                set(),
+                [1, 2],
+                page_frags=page_frags,
+                chrome_positions=chrome_positions,
+                modal_body_size=11.0,
+            )
+            cached_res = _best_page_match(
+                query,
+                page_texts,
+                set(),
+                [1, 2],
+                page_frags=page_frags,
+                chrome_positions=chrome_positions,
+                modal_body_size=11.0,
+                page_cands_cache=cache,
+            )
+            assert direct_res == cached_res
+            assert cached_res[0] is not None
+
+    def test_global_inverted_index_rest_pages_acceleration_distant_305_to_1305_and_small_book_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        import time
+
+        from _chunk_stitcher import (
+            _best_page_match,
+            _build_outline_page_search_index,
+            _build_page_candidates_cache,
+            _covering_fourgrams,
+            _select_indexed_rest_pages,
+            verify_outline_entries,
+        )
+        from conftest import _insert_vn_text
+
+        # Unit check on shared _covering_fourgrams
+        grams = _covering_fourgrams("bach truat rung")
+        assert len(grams) >= 2 and all(len(g) == 4 for g in grams)
+
+        # Build a 1,350-page synthetic book with fast filler pages and Vietnamese monograph targets
+        # - 1,300+ exact pages (plus 2,000+ total entries via 2 entries per page on subset)
+        # - >= 15 completely absent/missed entries to stress rest_pages fallback
+        # - 10 synthetic structural wrappers (Trang bìa, Vần M..Y)
+        # - 2 distant misplaced monographs:
+        #     (a) 305 -> 1305 (exact heading on p.1305, expected p.305 -> drift +1000)
+        #     (b) 867 -> 125  (catalog-prefixed title, body on p.125 omits prefix -> drift -742)
+        total_pages = 1350
+        pdf_path = tmp_path / "large_1350p_dictionary.pdf"
+        doc = pymupdf.open()
+        for p in range(1, total_pages + 1):
+            pg = doc.new_page(width=595, height=842)
+            if p == 1305:
+                _insert_vn_text(pg, (72, 95), "305. Cây Bạch Truật Rừng Đặc Hữu", fontsize=16, bold=True)
+                pg.insert_text((72, 140), f"Monograph {p} body text.", fontname="helv", fontsize=11)
+            elif p == 125:
+                _insert_vn_text(pg, (72, 95), "Cây Hoàng Liên Gai Quý Hiếm", fontsize=16, bold=True)
+                pg.insert_text((72, 140), f"Monograph {p} body text.", fontname="helv", fontsize=11)
+            elif p == 1:
+                pg.insert_text((72, 95), "Tu dien Cay thuoc Tap 2", fontname="helv", fontsize=18)
+            else:
+                pg.insert_text((72, 95), f"Muc {p} Chuyen luan duoc lieu {p}", fontname="helv", fontsize=15)
+                pg.insert_text((72, 140), f"Body content line on page {p}.", fontname="helv", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        # Construct 2,010-entry outline matching realistic TC-05 scale
+        entries: list[dict] = [
+            {"level": 1, "title": "Trang bìa", "page": 1},
+            {"level": 1, "title": "Vần M", "page": 10},
+            {"level": 1, "title": "Vần N", "page": 200},
+            {"level": 1, "title": "Vần O, Ô, Ơ", "page": 400},
+            {"level": 1, "title": "Vần P", "page": 600},
+            {"level": 1, "title": "Vần Q", "page": 800},
+            {"level": 1, "title": "Vần R", "page": 900},
+            {"level": 1, "title": "Vần S", "page": 1000},
+            {"level": 1, "title": "Vần T", "page": 1100},
+            {"level": 1, "title": "Vần Y", "page": 1300},
+        ]
+        # 2 distant misplaced entries
+        entries.append({"level": 2, "title": "305. Cây Bạch Truật Rừng Đặc Hữu", "page": 305})
+        entries.append({"level": 2, "title": "867. Cây Hoàng Liên Gai Quý Hiếm", "page": 867})
+        # 18 genuinely missed entries (forces 18 global rest_pages lookups!)
+        for m in range(1, 19):
+            entries.append({"level": 2, "title": f"Mục không tồn tại đặc biệt số {m} xyzq", "page": 20 + m * 50})
+        # Fill up to 2,010 entries referencing real body pages
+        for p in range(2, total_pages + 1):
+            if p in (125, 1305):
+                continue
+            entries.append({"level": 2, "title": f"Muc {p} Chuyen luan duoc lieu {p}", "page": p})
+        # Duplicate a subset to reach >= 2,000 entries total
+        for p in range(2, 690):
+            if p in (125, 1305):
+                continue
+            entries.append({"level": 2, "title": f"Muc {p} Chuyen luan duoc lieu {p}", "page": p})
+        assert len(entries) >= 2000
+
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_path),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "medium",
+            "entries": entries,
+        }
+
+        with pymupdf.open(str(pdf_path)) as d:
+            t0 = time.perf_counter()
+            report = verify_outline_entries(d, outline_doc, source_pdf=pdf_path, local_window=2, wide_window=25)
+            elapsed = time.perf_counter() - t0
+
+        assert elapsed < 10.0, f"verify_outline_entries took {elapsed:.2f}s (must be < 10s)"
+        assert report["entries_checked"] == len(entries)
+
+        by_title = {r["title"]: r for r in report["entry_results"]}
+        # Distant 305 -> 1305 and 867 -> 125 MUST be caught with 100% recall!
+        r305 = by_title["305. Cây Bạch Truật Rừng Đặc Hữu"]
+        assert r305["status"] == "misplaced"
+        assert r305["matched_page"] == 1305
+        assert r305["suggested_page"] == 1305
+        assert r305["drift"] == 1000
+
+        r867 = by_title["867. Cây Hoàng Liên Gai Quý Hiếm"]
+        assert r867["status"] == "misplaced"
+        assert r867["matched_page"] == 125
+        assert r867["suggested_page"] == 125
+        assert r867["drift"] == -742
+
+        # All synthetic structural wrappers MUST be unmatched (zero false misplaced)
+        for wrapper in ("Trang bìa", "Vần M", "Vần O, Ô, Ơ", "Vần Y"):
+            assert by_title[wrapper]["status"] == "unmatched"
+            assert by_title[wrapper]["matched_page"] is None
+
+        # Direct per-miss latency benchmark (< 25 ms per miss on 1,350-page index)
+        page_texts_bench = {p: [f"Muc {p} Chuyen luan duoc lieu {p}"] for p in range(1, total_pages + 1)}
+        page_texts_bench[1305] = ["305. Cây Bạch Truật Rừng Đặc Hữu"]
+        page_frags_bench = {
+            p: (
+                842.0,
+                [
+                    {
+                        "x0": 72.0, "y0": 95.0, "x1": 360.0, "y1": 111.0,
+                        "text": page_texts_bench[p][0], "font_size": 15.0, "is_bold": True, "dir": (1.0, 0.0),
+                    }
+                ],
+            )
+            for p in range(1, total_pages + 1)
+        }
+        cands_cache = _build_page_candidates_cache(page_frags_bench, set())
+        search_idx = _build_outline_page_search_index(cands_cache, page_texts_bench)
+        assert search_idx["top_k_limit"] == 25
+
+        miss_queries = [f"Chuyên luận dược liệu không có số {k} zzz" for k in range(20)]
+        t_miss0 = time.perf_counter()
+        for q in miss_queries:
+            rest = _select_indexed_rest_pages([q], search_idx, set(range(1, 52)), total_pages)
+            assert len(rest) <= 25
+            _best_page_match(
+                q,
+                page_texts_bench,
+                set(),
+                rest,
+                page_frags=page_frags_bench,
+                chrome_positions=set(),
+                modal_body_size=11.0,
+                page_cands_cache=cands_cache,
+            )
+        avg_miss_ms = (time.perf_counter() - t_miss0) * 1000.0 / len(miss_queries)
+        assert avg_miss_ms < 25.0, f"Per-miss rest_pages latency was {avg_miss_ms:.2f} ms (must be < 25 ms)"
+
+        # Empty-index safety fallback: small book (<= 40p) falls back to remaining unsearched pages;
+        # large book (> 40p) returns [] when index has zero hits
+        small_texts = {p: [f"Trang {p}"] for p in range(1, 36)}
+        small_idx = _build_outline_page_search_index({}, small_texts)
+        fb_small = _select_indexed_rest_pages(["qqqqq_no_hit"], small_idx, {1, 2, 3}, 35)
+        assert fb_small == list(range(4, 36))
+        fb_large = _select_indexed_rest_pages(["qqqqq_no_hit"], search_idx, {1, 2, 3}, total_pages)
+        assert fb_large == []
+
+    def test_synthetic_structural_wrappers_skip_global_scan_and_zero_false_misplaced(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import _chunk_stitcher
+        from conftest import _insert_vn_text
+
+        decoy_pages = {
+            51: "Trang bìa",
+            52: "Bìa trước",
+            53: "Bìa sau",
+            54: "Cover",
+            55: "Vần M",
+            56: "Vần O, Ô, Ơ",
+            57: "Vần Y",
+        }
+        pdf_path = tmp_path / "synthetic_wrappers_60p.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 61):
+            pg = doc.new_page(width=595, height=842)
+            if p in decoy_pages:
+                # 1 decoy per page so none of pages 51..57 are excluded as leaderless ToC pages
+                _insert_vn_text(pg, (72, 90), decoy_pages[p], fontsize=16, bold=True)
+            else:
+                _insert_vn_text(pg, (72, 100), f"Nội dung thân bài trang {p}", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        wrapper_titles = [
+            "Trang bìa",
+            "Bìa trước",
+            "Bìa sau",
+            "Bìa lót",
+            "Cover",
+            "Front Cover",
+            "Back Cover",
+            "Vần M",
+            "Vần O, Ô, Ơ",
+            "Vần Y",
+        ]
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_path),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "medium",
+            "entries": [{"level": 1, "title": t, "page": i + 1} for i, t in enumerate(wrapper_titles)],
+        }
+
+        observed_calls: dict[str, list[list[int]]] = {}
+        orig_best = _chunk_stitcher._best_page_match
+
+        def _spy_best(title, page_texts, toc_pages, candidate_pages, **kwargs):
+            observed_calls.setdefault(title, []).append(list(candidate_pages))
+            return orig_best(title, page_texts, toc_pages, candidate_pages, **kwargs)
+
+        monkeypatch.setattr(_chunk_stitcher, "_best_page_match", _spy_best)
+
+        with pymupdf.open(str(pdf_path)) as d:
+            report = _chunk_stitcher.verify_outline_entries(
+                d, outline_doc, source_pdf=pdf_path, local_window=2, wide_window=25
+            )
+
+        assert report["unmatched_count"] == len(wrapper_titles)
+        assert report["misplaced_count"] == 0
+        for res in report["entry_results"]:
+            assert res["status"] == "unmatched"
+            assert res["matched_page"] is None
+            # Each synthetic structural wrapper MUST ONLY invoke _best_page_match once (local_window only!)
+            assert len(observed_calls[res["title"]]) == 1
+            assert 55 not in observed_calls[res["title"]][0]
+
+    def test_catalog_prefix_core_matching_short_corroboration_prose_rejection_and_tone_ocr_drift(
+        self, tmp_path: Path
+    ) -> None:
+        from _chunk_stitcher import verify_outline_entries
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "catalog_core_matching.pdf"
+        doc = pymupdf.open()
+
+        # Page 1: bold large display heading "Và (Cây)" (corroborated short core!) + prose
+        p1 = doc.new_page(width=595, height=842)
+        _insert_vn_text(p1, (72, 95), "Và (Cây)", fontsize=16, bold=True)
+        for row in range(6):
+            _insert_vn_text(p1, (72, 160 + row * 22), f"Thân bài mô tả dược liệu và công dụng dòng {row + 1}.", fontsize=11)
+
+        # Page 2: bold large display heading "Mí" (corroborated!) + prose
+        p2 = doc.new_page(width=595, height=842)
+        _insert_vn_text(p2, (72, 95), "Mí", fontsize=16, bold=True)
+        for row in range(6):
+            _insert_vn_text(p2, (72, 160 + row * 22), f"Thân bài mô tả chi tiết cây thuốc dòng {row + 1}.", fontsize=11)
+
+        # Page 3: standalone exact line "Vả" at top of page (regular 11pt, exact line match c_fold == q_fold)
+        p3 = doc.new_page(width=595, height=842)
+        _insert_vn_text(p3, (72, 95), "Vả", fontsize=11, bold=False)
+        for row in range(6):
+            _insert_vn_text(p3, (72, 160 + row * 22), f"Nội dung mô tả cây thuốc dòng {row + 1}.", fontsize=11)
+
+        # Page 4: OCR tone-drifted heading "TỈNH HOA ĐẸP" (body omits "401. ")
+        p4 = doc.new_page(width=595, height=842)
+        _insert_vn_text(p4, (72, 95), "TỈNH HOA ĐẸP", fontsize=16, bold=True)
+        for row in range(6):
+            _insert_vn_text(p4, (72, 160 + row * 22), f"Nội dung mô tả thảo dược dòng {row + 1}.", fontsize=11)
+
+        # Page 5: catalog prefixes with hyphen / parenthesis separators where body omits prefix
+        p5 = doc.new_page(width=595, height=842)
+        _insert_vn_text(p5, (72, 95), "Cam thảo dây", fontsize=15, bold=True)
+        _insert_vn_text(p5, (72, 240), "Đương quy nam", fontsize=15, bold=True)
+        for row in range(5):
+            _insert_vn_text(p5, (72, 320 + row * 22), f"Thân bài mô tả công dụng dòng {row + 1}.", fontsize=11)
+
+        doc.save(str(pdf_path))
+        doc.close()
+
+        outline_doc = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_path),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "medium",
+            "entries": [
+                {"level": 1, "title": "1. Và", "page": 1},
+                {"level": 1, "title": "145. Mí", "page": 2},
+                {"level": 1, "title": "2. Vả", "page": 3},
+                {"level": 1, "title": "401. Tinh hoa đẹp", "page": 4},
+                {"level": 1, "title": "12- Cam thảo dây", "page": 5},
+                {"level": 1, "title": "18) Đương quy nam", "page": 5},
+            ],
+        }
+        with pymupdf.open(str(pdf_path)) as d:
+            report = verify_outline_entries(d, outline_doc, source_pdf=pdf_path, local_window=0, wide_window=2)
+
+        res_by_title = {r["title"]: r for r in report["entry_results"]}
+        assert res_by_title["1. Và"]["status"] == "exact"
+        assert res_by_title["1. Và"]["matched_page"] == 1
+        assert res_by_title["145. Mí"]["status"] == "exact"
+        assert res_by_title["145. Mí"]["matched_page"] == 2
+        assert res_by_title["2. Vả"]["status"] == "exact"
+        assert res_by_title["2. Vả"]["matched_page"] == 3
+        assert res_by_title["401. Tinh hoa đẹp"]["status"] == "exact"
+        assert res_by_title["401. Tinh hoa đẹp"]["matched_page"] == 4
+        assert res_by_title["12- Cam thảo dây"]["status"] == "exact"
+        assert res_by_title["18) Đương quy nam"]["status"] == "exact"
+
+        # Isolated prose-only PDF: common word "và" in long prose (even at top) AND in short mid-page
+        # unbolded prose (pos_idx >= 5) MUST be rejected by short-core heading corroboration!
+        prose_pdf = tmp_path / "prose_only_short_core_rejection.pdf"
+        dp = pymupdf.open()
+        pp = dp.new_page(width=595, height=842)
+        for row in range(6):
+            _insert_vn_text(
+                pp,
+                (72, 110 + row * 24),
+                "Nghiên cứu chiết xuất và kiểm nghiệm dược liệu cổ truyền vùng núi cao.",
+                fontsize=11,
+            )
+        # pos_idx == 6 (>= 5), regular 11pt, short 3-word non-exact line containing "và"
+        _insert_vn_text(pp, (72, 270), "và các loài", fontsize=11, bold=False)
+        dp.save(str(prose_pdf))
+        dp.close()
+
+        prose_outline = {
+            "schema_version": "1.0",
+            "source_pdf": str(prose_pdf),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "medium",
+            "entries": [{"level": 1, "title": "1. Và", "page": 1}],
+        }
+        with pymupdf.open(str(prose_pdf)) as d:
+            prose_rep = verify_outline_entries(d, prose_outline, source_pdf=prose_pdf, local_window=0, wide_window=2)
+        assert prose_rep["entry_results"][0]["status"] == "unmatched"
+        assert prose_rep["entry_results"][0]["matched_page"] is None
+
+
+

@@ -3197,3 +3197,135 @@ class TestV140CliProbeOcrLayeredEcho:
         assert manifest["text_health"]["is_ocr_layered"] is True
         assert manifest["text_health"]["pdf_producer"] == "ABBYY FineReader 15"
 
+
+class TestV141CliOutlineVerifyContract:
+    """T008 (US2 / QA-025 / FR-005, FR-006, FR-007, FR-010, FR-011)."""
+
+    def test_verify_anchors_outline_cli_schema_distant_misplaced_wrappers_and_catalog_short_core(
+        self, tmp_path: Path
+    ) -> None:
+        from conftest import _insert_vn_text
+
+        pdf_path = tmp_path / "cli_v141_outline_verify_65p.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 66):
+            pg = doc.new_page(width=595, height=842)
+            if p == 5:
+                _insert_vn_text(pg, (72, 95), "Và (Cây)", fontsize=16, bold=True)
+            elif p == 6:
+                for row in range(6):
+                    _insert_vn_text(
+                        pg,
+                        (72, 110 + row * 22),
+                        "Đoạn văn xuôi nhắc đến câu vè dân gian trong y học cổ truyền.",
+                        fontsize=11,
+                    )
+                continue
+            elif p == 7:
+                _insert_vn_text(pg, (72, 95), "Mí", fontsize=16, bold=True)
+            elif p == 8:
+                _insert_vn_text(pg, (72, 95), "TỈNH HOA ĐẸP", fontsize=16, bold=True)
+            elif p == 50:
+                _insert_vn_text(pg, (72, 95), "Trang bìa", fontsize=16, bold=True)
+                _insert_vn_text(pg, (72, 130), "Vần M", fontsize=16, bold=True)
+            elif p == 55:
+                _insert_vn_text(pg, (72, 170), "Cây Bạch Truật Quý Hiếm", fontsize=16, bold=True)
+            for row in range(4):
+                _insert_vn_text(pg, (72, 240 + row * 22), f"Nội dung thân bài trang {p} dòng {row + 1}.", fontsize=11)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        outline_file = tmp_path / "outline_v141.json"
+        outline_data = {
+            "schema_version": "1.0",
+            "source_pdf": str(pdf_path),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "medium",
+            "entries": [
+                {"level": 1, "title": "Trang bìa", "page": 1, "printed_page": None},
+                {"level": 1, "title": "Vần M", "page": 4, "printed_page": None},
+                {"level": 2, "title": "1. Và", "page": 5, "printed_page": "5"},
+                {"level": 2, "title": "99. Vè", "page": 6, "printed_page": "6"},
+                {"level": 2, "title": "145. Mí", "page": 7, "printed_page": "7"},
+                {"level": 2, "title": "401. Tinh hoa đẹp", "page": 8, "printed_page": "8"},
+                {"level": 2, "title": "305. Cây Bạch Truật Quý Hiếm", "page": 10, "printed_page": "10"},
+            ],
+        }
+        outline_file.write_text(json.dumps(outline_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        outline_bytes_before = outline_file.read_bytes()
+
+        report_file = tmp_path / "verify_v141_report.json"
+        proc = _run_cli(
+            "verify-anchors",
+            "--pdf",
+            str(pdf_path),
+            "--outline",
+            str(outline_file),
+            "--local-window",
+            "0",
+            "--window",
+            "25",
+            "--out",
+            str(report_file),
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert outline_file.read_bytes() == outline_bytes_before
+
+        stdout_obj = json.loads(proc.stdout)
+        assert stdout_obj["status"] == "OK"
+        assert stdout_obj["mode"] == "outline"
+        assert stdout_obj["entries_checked"] == 7
+        assert stdout_obj["exact_count"] == 3
+        assert stdout_obj["shifted_count"] == 0
+        assert stdout_obj["misplaced_count"] == 1
+        assert stdout_obj["unmatched_count"] == 3
+
+        report = json.loads(report_file.read_text(encoding="utf-8"))
+        # Preserve 100% JSON report schema compatibility per contracts/cli-contract.md
+        expected_top_keys = {
+            "mode",
+            "source_pdf",
+            "entries_checked",
+            "exact_count",
+            "shifted_count",
+            "misplaced_count",
+            "unmatched_count",
+            "verified_rate",
+            "locatable_rate",
+            "local_window",
+            "entry_results",
+            "anomalies",
+        }
+        assert set(report.keys()) == expected_top_keys
+        expected_entry_keys = {
+            "index",
+            "level",
+            "title",
+            "expected_page",
+            "printed_page",
+            "status",
+            "matched_page",
+            "suggested_page",
+            "drift",
+            "similarity",
+            "page_label_corroborated",
+            "warning",
+        }
+        for er in report["entry_results"]:
+            assert set(er.keys()) == expected_entry_keys
+
+        by_title = {r["title"]: r for r in report["entry_results"]}
+        assert by_title["Trang bìa"]["status"] == "unmatched"
+        assert by_title["Vần M"]["status"] == "unmatched"
+        assert by_title["1. Và"]["status"] == "exact" and by_title["1. Và"]["matched_page"] == 5
+        assert by_title["99. Vè"]["status"] == "unmatched" and by_title["99. Vè"]["matched_page"] is None
+        assert by_title["145. Mí"]["status"] == "exact" and by_title["145. Mí"]["matched_page"] == 7
+        assert by_title["401. Tinh hoa đẹp"]["status"] == "exact" and by_title["401. Tinh hoa đẹp"]["matched_page"] == 8
+        r305 = by_title["305. Cây Bạch Truật Quý Hiếm"]
+        assert r305["status"] == "misplaced"
+        assert r305["matched_page"] == 55
+        assert r305["suggested_page"] == 55
+        assert r305["drift"] == 45
+
+

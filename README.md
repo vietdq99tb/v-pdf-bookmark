@@ -42,6 +42,11 @@
 
 ---
 
+## What's New in `v1.4.1` (`QA-024`..`QA-026`, additive to `v1.4.0`)
+- **Tilt-Tolerant 2-Column ToC, Single-Dot Folios & Safe Wrap-Stitching (`QA-024`)**: Normalizes single leading-dot right-rail/trailing folios (`.46`, `.450`, `.454`) in `_extract_folio_token` and `_split_column_fragments` while preserving decimal (`3.5`, `Hệ số 3 .5`), currency (`USD .50`), initial (`.L`), and year-range (`2025 - 2030`) guards; adds greedy `1-to-1` vertical-midpoint pairing (`max(9 pt, 55% font_size)`) for tilted right-rail orphan folios; and guards `pending_buf` wrap-stitching against bare folios, standalone letter headers (`Y`, `Vần Y`), and consecutive numbered/structural items without breaking legitimate multi-line wraps.
+- **Instant Global Inverted-Index Full-Tree Verification (`QA-025`)**: Precomputes per-page heading candidates once (`_build_page_candidates_cache` with font-scaled `max(28 pt, 1.65 * max_sz)` wrap tolerance), indexes non-chrome/non-leader pages into a one-time diacritic-folded token + covering 4-gram inverted index capping `rest_pages` at `top-25` candidates (`<= 40p` empty-index safety fallback) so thousand-page full-tree checks finish in seconds (`< 25 ms`/miss) while keeping `100%` recall on distant misplaced entries (`305 -> 1305`); skips global sweeps for synthetic structural wrappers (*Trang bìa*, *Vần A..Z*); and adds catalog-prefix core-title fallback in `local_window` with heading corroboration for `<= 3`-char folded core titles (`1. Và`, `145. Mí`, rejecting prose `"và"`).
+- **Consistent OCR-Layered Preview Gate (`QA-026`)**: Aligns `SKILL.md` §3 Step 1 with §4 Condition 3 and Constitution `v1.4.0` Principle III so OCR-layered scanned PDFs always lock 1-shot and complete full-tree `verify-anchors --outline` review before showing Preview for user write confirmation, keeping `100%` schema compatibility and exact `13/13` runtime files.
+
 ## What's New in `v1.4.0` (`QA-018`..`QA-023`, additive to `v1.3.0`)
 - **High-DPI Whitespace Preservation & Dynamic 2-Column ToC (`QA-018`, `QA-019`)**: Never drops whitespace-only spans, scales decorative glyph filtering to `max(36 pt, 4.5% page_h)`, synthesizes horizontal word-gap spaces via `needs_gap_space` (protecting stacked Vietnamese diacritics), splits cross-gutter lines (`gap_x >= max(24 pt, 1.65 * max_size)`), dynamically detects off-center `[0.32W..0.68W]` vertical gutters with font-scaled wrap tolerances, and guards 1-column right-aligned folio rails (`right_page_token_ratio >= 0.70`).
 - **23x+ Zero-Image-Copy Extraction, Lazy `verify-anchors` & Indexed Full-Tree Verify (`QA-020`)**: Disables `TEXT_PRESERVE_IMAGES` on every `page.get_text("dict", ...)` call (`TEXT_DICT_NO_IMAGES_FLAGS`), adds lazy two-pass window-first extraction (`pages_extracted`, `lazy_fallback_triggered`) in `verify-anchors --anchors`, optimizes `_detect_sliding_window_chrome` with `bisect` (`O(N log N)`), and indexes `_identify_outline_toc_pages` via an inverted token map for fast `verify-anchors --outline`.
@@ -117,7 +122,7 @@ v-pdf-bookmark/
 ├── SKILL.md                       # Cross-agent skill runbook & prompt-injection safety contract
 ├── agents/
 │   └── openai.yaml                # Cross-agent metadata manifest (13 runtime files total)
-├── pyproject.toml                 # Core & dev dependency configuration (v1.4.0)
+├── pyproject.toml                 # Core & dev dependency configuration (v1.4.1)
 ├── scripts/
 │   ├── vpdf_bookmark.py           # Unified PEP 723 CLI entrypoint (probe, inspect-toc, render-pages, verify-anchors, stitch-chunks, sort-outline, apply)
 │   ├── _vn_encoding.py            # Per-span TCVN3/VNI decoder, NFC cleaner, Vietnamese dictionary collation, transient lock retry & TextLayerHealth

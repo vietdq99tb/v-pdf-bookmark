@@ -48,11 +48,45 @@ _INDEX_HEADER_RE = re.compile(
 # Comma-separated multi-page entries characteristic of an alphabetical Index
 _INDEX_MULTI_PAGE_RE = re.compile(r",\s*\d{1,4}\s*,\s*\d{1,4}")
 _PAGE_TOKEN_RE = re.compile(r"^(?:[ivxlcdmIVXLCDM]{1,7}|\d{1,5})$")
+_LEADING_DOT_FOLIO_RE = re.compile(r"^\s*[.,·]+\s*([ivxlcdmIVXLCDM]{1,7}|\d{1,5})\s*$")
+_BARE_DIGIT_END_RE = re.compile(r"\d\s*$")
 _LEADER_PAGE_SPLIT_RE = re.compile(
     r"^(.*?)(?:\s*(?:\.{2,}|\u2026+|(?:\.\s+){2,}\.?|-{4,}|_{3,})\s*)([ivxlcdmIVXLCDM]{1,7}|\d{1,5})\s*$"
 )
 _SPACED_PAGE_SPLIT_RE = re.compile(r"^(.*?)\s{3,}([ivxlcdmIVXLCDM]{1,7}|\d{1,5})\s*$")
+_SINGLE_DOT_PAGE_SPLIT_RE = re.compile(
+    r"^(.*?)(\s+)[.,·]+([ivxlcdmIVXLCDM]{1,7}|\d{1,5})\s*$"
+)
 _YEAR_RANGE_RE = re.compile(r"(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}\s*$")
+_STANDALONE_LETTER_HEADER_RE = re.compile(
+    r"^\s*(?:[A-ZĂÂĐÊÔƠƯ]|(?:[Vv][ầẦ][Nn]|VẦN)\s+[A-ZĂÂĐÊÔƠƯ](?:[\s,/\-]+[A-ZĂÂĐÊÔƠƯ])*)\s*$"
+)
+_NEW_NUMBERED_ITEM_RE = re.compile(
+    r"^\s*(?:\d{1,4}\s*[-‐–—.)]\s+(?![0-9]{4}\b)\S|(?:Chương|Phần|Mục|Điều|Phụ\s+lục|Chapter|Part|Section|Appendix)\s+\S)",
+    re.IGNORECASE,
+)
+
+
+def _extract_folio_token(raw_tok: str, *, allow_leading_dot: bool = False) -> str | None:
+    """Return a clean Arabic/Roman page token, optionally stripping leading OCR dots/commas (FR-001)."""
+    tok = str(raw_tok or "").strip()
+    if not tok:
+        return None
+    if _PAGE_TOKEN_RE.match(tok):
+        return tok
+    if allow_leading_dot:
+        m = _LEADING_DOT_FOLIO_RE.match(tok)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _is_new_numbered_or_structural_item(text: str) -> bool:
+    """Return True iff text starts an independent numbered or structural ToC item (excluding year ranges)."""
+    s = str(text or "").strip()
+    if not s or _YEAR_RANGE_RE.match(s):
+        return False
+    return bool(_NEW_NUMBERED_ITEM_RE.match(s))
 
 _ROMAN_VALS = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
 
@@ -1532,12 +1566,14 @@ def _split_column_fragments(
 
         # Reject 1-column right-aligned page-number rails AND within-column title->folio gaps
         right_page_token_ratio = (
-            sum(1 for f in right if _PAGE_TOKEN_RE.match(f["text"].strip())) / len(right)
+            sum(1 for f in right if _extract_folio_token(f["text"], allow_leading_dot=True) is not None)
+            / len(right)
         )
         min_r_x0 = min(float(f["x0"]) for f in right)
         imm_right = [f for f in right if float(f["x0"]) <= min_r_x0 + page_width * 0.12]
         imm_right_page_ratio = (
-            sum(1 for f in imm_right if _PAGE_TOKEN_RE.match(f["text"].strip())) / len(imm_right)
+            sum(1 for f in imm_right if _extract_folio_token(f["text"], allow_leading_dot=True) is not None)
+            / len(imm_right)
             if imm_right
             else 0.0
         )
@@ -1575,7 +1611,15 @@ def _parse_column_toc_lines(
         )
         and not _TOC_HEADER_RE.match(f["text"])
     ]
+    if not filtered:
+        return []
     filtered.sort(key=lambda f: (round(f["y0"], 1), round(f["x0"], 1)))
+
+    col_min_x0 = min(float(f["x0"]) for f in filtered)
+    col_max_x1 = max(float(f["x1"]) for f in filtered)
+    col_span = max(1.0, col_max_x1 - col_min_x0)
+    median_font_size = float(statistics.median([float(f["font_size"]) for f in filtered]))
+    rail_tol = max(12.0, 0.55 * median_font_size)
 
     # Cluster into visual rows with font-scaled baseline tolerance
     rows: list[list[dict[str, Any]]] = []
@@ -1587,7 +1631,7 @@ def _parse_column_toc_lines(
                 continue
         rows.append([frag])
 
-    # Detect right-aligned folio X rail across multi-fragment rows (FR-010)
+    # Detect right-aligned folio X rail across both multi-fragment rows AND right-half standalone folios (FR-001, FR-002)
     folio_x1s: list[float] = []
     for row in rows:
         if len(row) >= 2:
@@ -1595,18 +1639,32 @@ def _parse_column_toc_lines(
             last = row_sorted[-1]
             prev = row_sorted[-2]
             tok = last["text"].strip()
+            cleaned_tok = _extract_folio_token(tok, allow_leading_dot=True)
+            has_leading_dot = cleaned_tok is not None and cleaned_tok != tok
+            gap_r = float(last["x0"]) - float(prev["x1"])
             if (
-                _PAGE_TOKEN_RE.match(tok)
-                and (last["x0"] - prev["x1"]) >= 8.0
+                cleaned_tok is not None
+                and gap_r >= 8.0
                 and not _CURRENCY_PREFIX_END_RE.search(prev["text"])
                 and not _DECIMAL_PREFIX_END_RE.search(prev["text"])
+                and not _PERCENT_OR_CURRENCY_TOK_RE.match(tok)
+                and not (has_leading_dot and gap_r < 20.0 and _BARE_DIGIT_END_RE.search(prev["text"]))
+                and not _YEAR_RANGE_RE.search(f"{prev['text']} {cleaned_tok}")
             ):
                 folio_x1s.append(round(float(last["x1"]), 1))
+        elif len(row) == 1:
+            only = row[0]
+            if (
+                float(only["x0"]) >= col_min_x0 + 0.45 * col_span
+                and not _STANDALONE_LETTER_HEADER_RE.match(only["text"])
+                and _extract_folio_token(only["text"], allow_leading_dot=True) is not None
+            ):
+                folio_x1s.append(round(float(only["x1"]), 1))
 
     rail_x1: float | None = None
     if len(folio_x1s) >= 2:
-        best_cluster_x = max(folio_x1s, key=lambda x: sum(1 for o in folio_x1s if abs(o - x) <= 12.0))
-        cluster_hits = sum(1 for o in folio_x1s if abs(o - best_cluster_x) <= 12.0)
+        best_cluster_x = max(folio_x1s, key=lambda x: sum(1 for o in folio_x1s if abs(o - x) <= rail_tol))
+        cluster_hits = sum(1 for o in folio_x1s if abs(o - best_cluster_x) <= rail_tol)
         if cluster_hits >= 2:
             rail_x1 = best_cluster_x
 
@@ -1622,20 +1680,24 @@ def _parse_column_toc_lines(
             gap = last["x0"] - prev["x1"]
             last_tok = last["text"].strip()
             prev_txt = prev["text"].strip()
-            on_rail = rail_x1 is not None and abs(float(last["x1"]) - rail_x1) <= 12.0
+            cleaned_last_folio = _extract_folio_token(last_tok, allow_leading_dot=True)
+            has_leading_dot = cleaned_last_folio is not None and cleaned_last_folio != last_tok
+            on_rail = rail_x1 is not None and abs(float(last["x1"]) - rail_x1) <= rail_tol
             min_gap = 8.0 if on_rail else 14.0
             is_guarded_currency_or_decimal = (
                 bool(_CURRENCY_PREFIX_END_RE.search(prev_txt))
                 or bool(_DECIMAL_PREFIX_END_RE.search(prev_txt))
                 or bool(_PERCENT_OR_CURRENCY_TOK_RE.match(last_tok))
+                or (has_leading_dot and not on_rail and gap < 20.0 and bool(_BARE_DIGIT_END_RE.search(prev_txt)))
             )
             if (
                 gap >= min_gap
-                and _PAGE_TOKEN_RE.match(last_tok)
+                and cleaned_last_folio is not None
                 and not is_guarded_currency_or_decimal
                 and not _YEAR_RANGE_RE.search(f"{prev_txt} {last_tok}")
+                and not _YEAR_RANGE_RE.search(f"{prev_txt} {cleaned_last_folio}")
             ):
-                trailing_page = last_tok
+                trailing_page = cleaned_last_folio
                 title_parts = [f["text"] for f in row[:-1]]
             else:
                 title_parts = [f["text"] for f in row]
@@ -1644,7 +1706,7 @@ def _parse_column_toc_lines(
 
         joined = " ".join(title_parts).strip()
 
-        # If trailing_page not already separated by column gap, check dot leaders / wide spaces
+        # If trailing_page not already separated by column gap, check dot leaders / wide spaces / single-dot folio
         if trailing_page is None:
             m_lead = _LEADER_PAGE_SPLIT_RE.match(joined)
             if m_lead:
@@ -1666,11 +1728,33 @@ def _parse_column_toc_lines(
                     ):
                         joined = cand_title
                         trailing_page = cand_page
+                else:
+                    m_dot = _SINGLE_DOT_PAGE_SPLIT_RE.match(joined)
+                    if m_dot and not _YEAR_RANGE_RE.search(joined):
+                        cand_title = m_dot.group(1).strip()
+                        ws = m_dot.group(2)
+                        cand_page = m_dot.group(3).strip()
+                        narrow_ws_ok = (len(ws) >= 3) or (
+                            cand_page.isdigit() and not _BARE_DIGIT_END_RE.search(cand_title)
+                        )
+                        if (
+                            cand_title
+                            and narrow_ws_ok
+                            and not _CURRENCY_PREFIX_END_RE.search(cand_title)
+                            and not _DECIMAL_PREFIX_END_RE.search(cand_title)
+                        ):
+                            joined = cand_title
+                            trailing_page = cand_page
 
         cleaned = clean_title(joined)
         if not cleaned and trailing_page is None:
-            continue
+            if _extract_folio_token(joined, allow_leading_dot=True) is None:
+                continue
+            cleaned = joined.strip()
 
+        row_x1 = max(float(f["x1"]) for f in row)
+        row_min_y0 = min(float(f["y0"]) for f in row)
+        row_max_y1 = max(float(f["y1"]) for f in row)
         raw_lines.append(
             {
                 "page": page_num,
@@ -1680,22 +1764,137 @@ def _parse_column_toc_lines(
                 "trailing_page": trailing_page,
                 "font_size": row[0]["font_size"],
                 "is_bold": row[0]["is_bold"],
+                "_x1": round(row_x1, 2),
+                "_y1": round(row_max_y1, 2),
+                "_mid_y": 0.5 * (row_min_y0 + row_max_y1),
+                "_single_frag": len(row) == 1,
             }
         )
 
-    # Stitch wrapped multi-line titles (line without trailing_page followed closely by line WITH trailing_page)
+    # Tilt-tolerant 1-to-1 greedy pairing of right-rail orphan folios with nearest unpaired title row (FR-002)
+    orphan_folio_indices: dict[int, str] = {}
+    for idx, ln in enumerate(raw_lines):
+        if ln["trailing_page"] is not None or not ln["_single_frag"]:
+            continue
+        cleaned_folio = _extract_folio_token(ln["text"], allow_leading_dot=True)
+        if cleaned_folio is None:
+            continue
+        f_sz = float(ln["font_size"])
+        in_rail = (
+            (abs(float(ln["_x1"]) - rail_x1) <= max(16.0, 0.65 * f_sz))
+            if rail_x1 is not None
+            else (float(ln["x0"]) >= col_min_x0 + 0.55 * col_span)
+        )
+        if in_rail and not (rail_x1 is None and _STANDALONE_LETTER_HEADER_RE.match(ln["text"])):
+            orphan_folio_indices[idx] = cleaned_folio
+
+    consumed_folio_indices: set[int] = set()
+    if orphan_folio_indices:
+        # Candidate tuples: (mid_y_delta, title_row_index, folio_row_index, cleaned_folio)
+        pair_candidates: list[tuple[float, int, int, str]] = []
+        for t_idx, t_ln in enumerate(raw_lines):
+            if (
+                t_ln["trailing_page"] is not None
+                or t_idx in orphan_folio_indices
+                or not t_ln["text"]
+                or _STANDALONE_LETTER_HEADER_RE.match(t_ln["text"])
+            ):
+                continue
+            t_x0 = float(t_ln["x0"])
+            t_x1 = float(t_ln["_x1"])
+            t_mid_y = float(t_ln["_mid_y"])
+            t_sz = float(t_ln["font_size"])
+            for f_idx, cleaned_folio in orphan_folio_indices.items():
+                if f_idx == t_idx:
+                    continue
+                f_ln = raw_lines[f_idx]
+                f_x0 = float(f_ln["x0"])
+                if not (t_x1 <= f_x0 - 4.0 or t_x0 < f_x0 - 20.0):
+                    continue
+                f_mid_y = float(f_ln["_mid_y"])
+                f_sz = float(f_ln["font_size"])
+                tilt_tol = max(9.0, 0.55 * max(f_sz, t_sz))
+                mid_y_delta = abs(f_mid_y - t_mid_y)
+                if mid_y_delta <= tilt_tol:
+                    pair_candidates.append((mid_y_delta, t_idx, f_idx, cleaned_folio))
+
+        pair_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        paired_titles: set[int] = set()
+        for _delta, t_idx, f_idx, cleaned_folio in pair_candidates:
+            if t_idx in paired_titles or f_idx in consumed_folio_indices:
+                continue
+            raw_lines[t_idx]["trailing_page"] = cleaned_folio
+            paired_titles.add(t_idx)
+            consumed_folio_indices.add(f_idx)
+
+    paired_raw_lines = [ln for idx, ln in enumerate(raw_lines) if idx not in consumed_folio_indices]
+
+    def _public_line(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "page": item["page"],
+            "x0": item["x0"],
+            "y0": item["y0"],
+            "text": item["text"],
+            "trailing_page": item["trailing_page"],
+            "font_size": item["font_size"],
+            "is_bold": item["is_bold"],
+        }
+
+    # Stitch wrapped multi-line titles with safe WrapStitchLineState guards (FR-003)
     stitched: list[dict[str, Any]] = []
     pending_buf: list[dict[str, Any]] = []
 
-    for ln in raw_lines:
+    for ln in paired_raw_lines:
         wrap_tol = max(28.0, float(ln["font_size"]) * 1.65)
+        cleaned_orphan_tok = (
+            _extract_folio_token(ln["text"], allow_leading_dot=True)
+            if ln["trailing_page"] is None
+            else None
+        )
+        f_sz = float(ln["font_size"])
+        is_right_rail_folio_tok = (
+            cleaned_orphan_tok is not None
+            and ln["_single_frag"]
+            and rail_x1 is not None
+            and abs(float(ln["_x1"]) - rail_x1) <= max(16.0, 0.65 * f_sz)
+        )
+        is_standalone_letter_header = (
+            ln["trailing_page"] is None
+            and bool(_STANDALONE_LETTER_HEADER_RE.match(ln["text"]))
+            and not is_right_rail_folio_tok
+        )
+        is_orphan_folio = (
+            cleaned_orphan_tok is not None
+            and not is_standalone_letter_header
+        )
+        starts_numbered_or_structural_item = _is_new_numbered_or_structural_item(ln["text"])
+
+        if is_standalone_letter_header:
+            if pending_buf:
+                stitched.extend(_public_line(p) for p in pending_buf)
+                pending_buf = []
+            stitched.append(_public_line(ln))
+            continue
+
+        if is_orphan_folio:
+            if pending_buf:
+                stitched.extend(_public_line(p) for p in pending_buf)
+                pending_buf = []
+            continue
+
         if ln["trailing_page"] is None:
-            # Avoid accumulating excessively distant unrelated lines
-            if pending_buf and (ln["y0"] - pending_buf[-1]["y0"]) > wrap_tol:
-                stitched.extend(pending_buf)
+            # Flush pending_buf when distant OR when starting an independent numbered/structural item
+            if pending_buf and (
+                (ln["y0"] - pending_buf[-1]["y0"]) > wrap_tol
+                or starts_numbered_or_structural_item
+            ):
+                stitched.extend(_public_line(p) for p in pending_buf)
                 pending_buf = []
             pending_buf.append(ln)
         else:
+            if pending_buf and starts_numbered_or_structural_item:
+                stitched.extend(_public_line(p) for p in pending_buf)
+                pending_buf = []
             if pending_buf and (ln["y0"] - pending_buf[-1]["y0"]) <= wrap_tol:
                 combined_text = " ".join([p["text"] for p in pending_buf] + ([ln["text"]] if ln["text"] else []))
                 first = pending_buf[0]
@@ -1713,12 +1912,12 @@ def _parse_column_toc_lines(
                 pending_buf = []
             else:
                 if pending_buf:
-                    stitched.extend(pending_buf)
+                    stitched.extend(_public_line(p) for p in pending_buf)
                     pending_buf = []
-                stitched.append(ln)
+                stitched.append(_public_line(ln))
 
     if pending_buf:
-        stitched.extend(pending_buf)
+        stitched.extend(_public_line(p) for p in pending_buf)
 
     return stitched
 
