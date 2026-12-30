@@ -10,7 +10,7 @@ import math
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, NamedTuple, Sequence
 
 import pymupdf
 
@@ -43,6 +43,54 @@ _SYNTHETIC_STRUCTURAL_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _CATALOG_PREFIX_RE = re.compile(r"^\s*\d{1,4}\s*[.\-‐–—)]\s+(.+?)\s*$")
+_FAST_FOLD_FALLBACK_RE = re.compile(r"[\x00-\x1f\x7f\\]|  |\.\.|\.\s+\.|----|___")
+_VN_FOLD_TABLE: dict[int, str] = {
+    ord(ch): strip_vietnamese_diacritics(ch)
+    for ch in (
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "ÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝàáâãèéêìíòóôõùúý"
+        "ĂăĐđĨĩŨũƠơƯư"
+        "ẠạẢảẤấẦầẨẩẪẫẬậẮắẰằẲẳẴẵẶặ"
+        "ẸẹẺẻẼẽẾếỀềỂểỄễỆệ"
+        "ỈỉỊị"
+        "ỌọỎỏỐốỒồỔổỖỗỘộỚớỜờỞởỠỡỢợ"
+        "ỤụỦủỨứỪừỬửỮữỰự"
+        "ỲỳỴỵỶỷỸỹ"
+    )
+}
+
+
+def _fast_fold_clean(text: str) -> str:
+    """Exact-parity fast path for strip_vietnamese_diacritics(clean_title(text)).
+
+    Uses C-speed str.translate on precomposed Vietnamese NFC + clean ASCII lines, falling back
+    to strip_vietnamese_diacritics(clean_title(text)) whenever any control character, non-ASCII
+    punctuation/combining mark, escape, multi-space, or leader pattern is present.
+    """
+    if not text:
+        return ""
+    folded = text.translate(_VN_FOLD_TABLE)
+    if folded.isascii() and _FAST_FOLD_FALLBACK_RE.search(folded) is None:
+        return folded.strip()
+    return strip_vietnamese_diacritics(clean_title(text))
+
+
+class PrecomputedOutlineEntry(NamedTuple):
+    """Precomputed outline entry record for single-line ToC page detection (FR-001)."""
+
+    clean_text: str
+    expected_page: int
+    min_hits_080: int
+    folded_text: str
+    token_set: frozenset[str]
+
+
+class PrecomputedCandidateFold(NamedTuple):
+    """Pre-normalized fold record paired 1-to-1 with CachedPageHeadingCandidate (FR-002)."""
+
+    has_dot_leader: bool
+    folded_text: str
+    token_set: frozenset[str]
 
 
 def _covering_fourgrams(fold: str) -> list[str]:
@@ -52,7 +100,7 @@ def _covering_fourgrams(fold: str) -> list[str]:
     q_len = len(fold)
     if q_len < 4:
         return []
-    min_sub = max(4, int(math.ceil(0.55 * q_len)))
+    min_sub = max(4, (11 * q_len + 19) // 20)
     out: list[str] = []
     p = 0
     max_p = q_len - min_sub
@@ -142,11 +190,37 @@ def _build_page_candidates_cache(
     }
 
 
+def _build_single_page_folded_candidates(
+    cands: Sequence[tuple[str, int, float, bool, bool, int]],
+) -> list[PrecomputedCandidateFold]:
+    """Precompute dot-leader flag, diacritic-folded text, and token set per candidate (FR-002)."""
+    folded: list[PrecomputedCandidateFold] = []
+    for cand_txt, _pos_idx, _max_sz, _is_bld, _is_ch, _p_cnt in cands:
+        if _DOT_LEADER_RE.search(cand_txt):
+            folded.append(PrecomputedCandidateFold(True, "", frozenset()))
+        else:
+            c_fold = _fast_fold_clean(cand_txt)
+            c_tok_set = frozenset(_TOKEN_RE.findall(c_fold))
+            folded.append(PrecomputedCandidateFold(False, c_fold, c_tok_set))
+    return folded
+
+
+def _build_page_folded_candidates_cache(
+    page_cands_cache: dict[int, list[tuple[str, int, float, bool, bool, int]]],
+) -> dict[int, list[PrecomputedCandidateFold]]:
+    """Build parallel PrecomputedCandidateFold cache paired 1-to-1 with page_cands_cache (FR-002)."""
+    return {
+        pnum: _build_single_page_folded_candidates(cands)
+        for pnum, cands in page_cands_cache.items()
+    }
+
+
 def _build_outline_page_search_index(
     page_cands_cache: dict[int, list[tuple[str, int, float, bool, bool, int]]],
     page_texts: dict[int, list[str]],
     *,
     top_k_limit: int = 25,
+    page_folded_cache: dict[int, list[PrecomputedCandidateFold]] | None = None,
 ) -> dict[str, Any]:
     """Build a one-time global inverted index (diacritic-folded tokens + 4-grams) over
     non-chrome, non-dot-leader page candidates to accelerate rest_pages fallback (FR-005).
@@ -161,15 +235,24 @@ def _build_outline_page_search_index(
         page_4grams: set[str] = set()
         cands = page_cands_cache.get(pnum)
         if cands:
+            folded_list = (
+                page_folded_cache.get(pnum) if page_folded_cache is not None else None
+            )
+            if folded_list is None or len(folded_list) != len(cands):
+                folded_list = _build_single_page_folded_candidates(cands)
+                if page_folded_cache is not None:
+                    page_folded_cache[pnum] = folded_list
             pos_seen: dict[int, int] = {}
-            for cand_txt, pos_idx, _max_sz, _is_bld, is_ch, _p_cnt in cands:
-                if is_ch or _DOT_LEADER_RE.search(cand_txt):
+            for (_cand_txt, pos_idx, _max_sz, _is_bld, is_ch, _p_cnt), fold_rec in zip(
+                cands, folded_list
+            ):
+                if is_ch or fold_rec.has_dot_leader:
                     continue
                 cnt = pos_seen.get(pos_idx, 0) + 1
                 pos_seen[pos_idx] = cnt
-                page_tokens.update(_normalize_match_tokens(cand_txt))
+                page_tokens.update(fold_rec.token_set)
                 if cnt <= 2:
-                    cf = strip_vietnamese_diacritics(clean_title(cand_txt))[:120]
+                    cf = fold_rec.folded_text[:120]
                     if len(cf) >= 4:
                         for k in range(len(cf) - 3):
                             page_4grams.add(cf[k : k + 4])
@@ -177,8 +260,9 @@ def _build_outline_page_search_index(
             for ln in page_texts.get(pnum, [])[:25]:
                 if _DOT_LEADER_RE.search(ln):
                     continue
-                page_tokens.update(_normalize_match_tokens(ln))
-                cf = strip_vietnamese_diacritics(clean_title(ln))[:120]
+                cf_full = _fast_fold_clean(ln)
+                page_tokens.update(_TOKEN_RE.findall(cf_full))
+                cf = cf_full[:120]
                 if len(cf) >= 4:
                     for k in range(len(cf) - 3):
                         page_4grams.add(cf[k : k + 4])
@@ -249,7 +333,7 @@ def _select_indexed_rest_pages(
 
 
 def _normalize_match_tokens(text: str) -> list[str]:
-    folded = strip_vietnamese_diacritics(clean_title(text))
+    folded = _fast_fold_clean(text)
     return _TOKEN_RE.findall(folded)
 
 
@@ -259,8 +343,8 @@ def _line_similarity(query: str, candidate_line: str) -> float:
         # Penalize ToC dot-leader lines so body headings always win
         return 0.0
 
-    q_fold = strip_vietnamese_diacritics(clean_title(query))
-    c_fold = strip_vietnamese_diacritics(clean_title(candidate_line))
+    q_fold = _fast_fold_clean(query)
+    c_fold = _fast_fold_clean(candidate_line)
     if not q_fold or not c_fold:
         return 0.0
 
@@ -270,8 +354,8 @@ def _line_similarity(query: str, candidate_line: str) -> float:
         if shorter >= 4 and shorter / longer >= 0.55:
             return 1.0
 
-    q_toks = _normalize_match_tokens(query)
-    c_toks = _normalize_match_tokens(candidate_line)
+    q_toks = _TOKEN_RE.findall(q_fold)
+    c_toks = _TOKEN_RE.findall(c_fold)
     if not q_toks or not c_toks:
         return 0.0
 
@@ -282,6 +366,37 @@ def _line_similarity(query: str, candidate_line: str) -> float:
     precision = overlap / len(c_set)
     if recall == 0:
         return 0.0
+    return round(0.70 * recall + 0.30 * precision, 4)
+
+
+def _precomputed_line_similarity(
+    q_fold: str,
+    q_tok_set: frozenset[str],
+    c_fold: str,
+    c_tok_set: frozenset[str],
+) -> float:
+    """Exact-parity diacritic-tolerant similarity using pre-folded strings and token sets
+    (FR-001, FR-002). Caller must already exclude dot-leader lines.
+    """
+    if not q_fold or not c_fold:
+        return 0.0
+
+    if q_fold in c_fold or c_fold in q_fold:
+        q_len = len(q_fold)
+        c_len = len(c_fold)
+        shorter = q_len if q_len < c_len else c_len
+        longer = c_len if q_len < c_len else q_len
+        if shorter >= 4 and shorter / longer >= 0.55:
+            return 1.0
+
+    if not q_tok_set or not c_tok_set:
+        return 0.0
+
+    overlap = len(q_tok_set & c_tok_set)
+    if overlap == 0:
+        return 0.0
+    recall = overlap / len(q_tok_set)
+    precision = overlap / len(c_tok_set)
     return round(0.70 * recall + 0.30 * precision, 4)
 
 
@@ -346,11 +461,12 @@ def _best_page_match(
     modal_body_size: float = 11.0,
     page_labels_map: dict[int, str] | None = None,
     page_cands_cache: dict[int, list[tuple[str, int, float, bool, bool, int]]] | None = None,
+    page_folded_cache: dict[int, list[PrecomputedCandidateFold]] | None = None,
     require_heading_corroboration: bool = False,
 ) -> tuple[int | None, float, bool]:
     """Find the best matching body page using multi-signal scoring (2-3 line wraps,
     displayHeading boost, auxiliary /PageLabels corroboration, attribution/table/chrome penalties,
-    optional precomputed page_cands_cache, and short-core heading corroboration).
+    optional precomputed page_cands_cache + page_folded_cache, and short-core heading corroboration).
     """
     best_page: int | None = None
     best_rank = 0.0
@@ -360,8 +476,10 @@ def _best_page_match(
 
     clean_q = clean_title(title)
     query_has_parens = clean_q.endswith(")")
-    q_fold = strip_vietnamese_diacritics(clean_q) if require_heading_corroboration else ""
-    q_tok_set = set(_normalize_match_tokens(clean_q)) if require_heading_corroboration else set()
+    q_fold = _fast_fold_clean(clean_q)
+    if not q_fold:
+        return None, 0.0, False
+    q_tok_set = frozenset(_TOKEN_RE.findall(q_fold))
     chrome_set = chrome_positions or set()
     labels_map = page_labels_map or {}
     printed_norm = printed_raw.strip().lower()
@@ -389,16 +507,28 @@ def _best_page_match(
             if not cands:
                 continue
 
-            for cand_txt, pos_idx, max_sz, is_bld, is_ch, p_cnt in cands:
+            if page_folded_cache is not None:
+                folded_list = page_folded_cache.get(pnum)
+                if folded_list is None or len(folded_list) != len(cands):
+                    folded_list = _build_single_page_folded_candidates(cands)
+                    page_folded_cache[pnum] = folded_list
+            else:
+                folded_list = _build_single_page_folded_candidates(cands)
+
+            for (cand_txt, pos_idx, max_sz, is_bld, is_ch, p_cnt), fold_rec in zip(
+                cands, folded_list
+            ):
+                if fold_rec.has_dot_leader:
+                    continue
+                c_fold = fold_rec.folded_text
+                c_tok_set = fold_rec.token_set
                 if require_heading_corroboration:
-                    if _DOT_LEADER_RE.search(cand_txt):
-                        continue
-                    c_clean = clean_title(cand_txt)
-                    c_fold = strip_vietnamese_diacritics(c_clean)
-                    c_toks = _normalize_match_tokens(c_clean)
                     is_exact_line = bool(q_fold and c_fold == q_fold)
                     is_short_heading_match = is_exact_line or (
-                        len(c_toks) <= 3 and bool(q_tok_set) and q_tok_set <= set(c_toks)
+                        bool(q_tok_set)
+                        and q_tok_set <= c_tok_set
+                        and len(c_tok_set) <= 3
+                        and len(_TOKEN_RE.findall(c_fold)) <= 3
                     )
                     if not is_short_heading_match:
                         continue
@@ -411,7 +541,7 @@ def _best_page_match(
                     if not has_heading_signal:
                         continue
 
-                base_sim = _line_similarity(title, cand_txt)
+                base_sim = _precomputed_line_similarity(q_fold, q_tok_set, c_fold, c_tok_set)
                 if base_sim < 0.65:
                     continue
                 rank = base_sim
@@ -436,19 +566,19 @@ def _best_page_match(
             if not lines:
                 continue
             for idx, ln in enumerate(lines[:25]):
+                if _DOT_LEADER_RE.search(ln):
+                    continue
+                c_fold = _fast_fold_clean(ln)
+                c_toks = _TOKEN_RE.findall(c_fold)
+                c_tok_set = frozenset(c_toks)
                 if require_heading_corroboration:
-                    if _DOT_LEADER_RE.search(ln):
-                        continue
-                    c_clean = clean_title(ln)
-                    c_fold = strip_vietnamese_diacritics(c_clean)
-                    c_toks = _normalize_match_tokens(c_clean)
                     is_exact_line = bool(q_fold and c_fold == q_fold)
                     if not (
                         is_exact_line
-                        or (idx < 5 and len(c_toks) <= 3 and bool(q_tok_set) and q_tok_set <= set(c_toks))
+                        or (idx < 5 and len(c_toks) <= 3 and bool(q_tok_set) and q_tok_set <= c_tok_set)
                     ):
                         continue
-                base_sim = _line_similarity(title, ln)
+                base_sim = _precomputed_line_similarity(q_fold, q_tok_set, c_fold, c_tok_set)
                 if base_sim < 0.65:
                     continue
                 rank = base_sim + (0.03 if idx < 5 else 0.0) + (0.06 if p_label_corr else 0.0)
@@ -551,6 +681,7 @@ def verify_anchors(
     _ensure_pages(sorted(pass1_pages))
     chrome_positions, modal_body_size, toc_pages = _compute_stats()
     page_cands_cache: dict[int, list[tuple[str, int, float, bool, bool, int]]] = {}
+    page_folded_cache: dict[int, list[PrecomputedCandidateFold]] = {}
     all_pages = list(range(1, page_count + 1))
 
     prelim: list[dict[str, Any]] = []
@@ -563,6 +694,7 @@ def verify_anchors(
             "modal_body_size": modal_body_size,
             "page_labels_map": page_labels_map,
             "page_cands_cache": page_cands_cache,
+            "page_folded_cache": page_folded_cache,
         }
         if arabic_val is not None:
             lo = max(1, arabic_val - window)
@@ -603,6 +735,7 @@ def verify_anchors(
         _ensure_pages(all_pages)
         chrome_positions, modal_body_size, toc_pages = _compute_stats()
         page_cands_cache = {}
+        page_folded_cache = {}
         prelim = []
         for title, printed_raw, roman_val, arabic_val in parsed_anchors:
             match_kw = {
@@ -612,6 +745,7 @@ def verify_anchors(
                 "modal_body_size": modal_body_size,
                 "page_labels_map": page_labels_map,
                 "page_cands_cache": page_cands_cache,
+                "page_folded_cache": page_folded_cache,
             }
             if arabic_val is not None:
                 lo = max(1, arabic_val - window)
@@ -666,6 +800,7 @@ def verify_anchors(
                 "modal_body_size": modal_body_size,
                 "page_labels_map": page_labels_map,
                 "page_cands_cache": page_cands_cache,
+                "page_folded_cache": page_folded_cache,
             }
             if arabic_val is not None:
                 mp, sim, lc = _best_page_match(
@@ -895,36 +1030,60 @@ def _identify_outline_toc_pages(
     local_window: int = 2,
 ) -> set[int]:
     """Identify ToC/Index pages during full-tree outline verification with an
-    anti-self-exclusion guard protecting multi-heading body pages (FR-012 / research.md R5).
+    anti-self-exclusion guard protecting multi-heading body pages (FR-001, FR-012).
 
+    Evaluates top_lines = lines[:40] strictly line-by-line with exact rounding-safe single-line
+    token and 4-gram length bounds for 100% mathematical parity with _line_similarity >= 0.80.
     A leaderless page is marked as a ToC page ONLY when it matches >= 3 distinct outline
     entries whose expected_page is far from that page: abs(expected_page - pnum) > max(3, local_window).
     """
     toc_pages: set[int] = set()
     far_margin = max(3, int(local_window))
 
-    # Precompute distinct normalized entries + inverted token index + covering 4-gram
-    # substring index for O(page_tokens + page_4grams) exact parity with _line_similarity.
-    distinct_entries: list[tuple[str, int, int, str]] = []
+    distinct_entries: list[PrecomputedOutlineEntry] = []
     token_to_entries: dict[str, list[int]] = {}
+    token_min_q: dict[str, int] = {}
+    token_max_q: dict[str, int] = {}
     substr_4gram_to_entries: dict[str, list[int]] = {}
     seen_folds: set[str] = set()
     for entry in entries:
         ct = clean_title(str(entry.get("title", "")))
         if len(ct) < 4:
             continue
-        fold = strip_vietnamese_diacritics(ct)
+        fold = _fast_fold_clean(ct)
         if not fold or fold in seen_folds:
             continue
         seen_folds.add(fold)
-        toks = set(_normalize_match_tokens(ct))
+        tok_set = frozenset(_TOKEN_RE.findall(fold))
+        q_tok_cnt = len(tok_set)
         e_idx = len(distinct_entries)
-        min_hits = max(1, int(math.ceil(0.6 * len(toks)))) if toks else 10**9
-        distinct_entries.append((ct, int(entry.get("page", 1)), min_hits, fold))
-        for tok in toks:
+        min_hits = (
+            max(1, int(math.ceil((0.49995 / 0.70) * q_tok_cnt)))
+            if q_tok_cnt > 0
+            else 10**9
+        )
+        distinct_entries.append(
+            PrecomputedOutlineEntry(
+                clean_text=ct,
+                expected_page=int(entry.get("page", 1)),
+                min_hits_080=min_hits,
+                folded_text=fold,
+                token_set=tok_set,
+            )
+        )
+        for tok in tok_set:
             token_to_entries.setdefault(tok, []).append(e_idx)
+            prev_min = token_min_q.get(tok)
+            if prev_min is None or q_tok_cnt < prev_min:
+                token_min_q[tok] = q_tok_cnt
+            prev_max = token_max_q.get(tok, 0)
+            if q_tok_cnt > prev_max:
+                token_max_q[tok] = q_tok_cnt
         for g in _covering_fourgrams(fold):
             substr_4gram_to_entries.setdefault(g, []).append(e_idx)
+
+    max_entry_fold_len = max((len(e.folded_text) for e in distinct_entries), default=0)
+    max_substr_line_len = int(max_entry_fold_len / 0.55) + 1 if max_entry_fold_len >= 4 else 0
 
     for pnum, lines in page_texts.items():
         if any(_TOC_HEADER_RE.match(ln) for ln in lines[:4]):
@@ -936,56 +1095,105 @@ def _identify_outline_toc_pages(
             continue
         if len(distinct_entries) >= 3 and len(lines) >= 3:
             top_lines = lines[:40]
-            page_tokens: set[str] = set()
-            page_4grams: set[str] = set()
-            folded_non_leader: list[str] = []
+            matched_far_entries: set[int] = set()
             for ln in top_lines:
-                page_tokens.update(_normalize_match_tokens(ln))
-                if not _DOT_LEADER_RE.search(ln):
-                    cf = strip_vietnamese_diacritics(clean_title(ln))
-                    if len(cf) >= 4:
-                        folded_non_leader.append(cf)
-                        for k in range(len(cf) - 3):
-                            page_4grams.add(cf[k : k + 4])
-            hit_counts: Counter[int] = Counter()
-            for tok in page_tokens:
-                idx_list = token_to_entries.get(tok)
-                if idx_list:
-                    hit_counts.update(idx_list)
-            candidate_ids: set[int] = {
-                e_idx for e_idx, cnt in hit_counts.items() if cnt >= distinct_entries[e_idx][2]
-            }
-            if folded_non_leader:
-                substr_candidates: set[int] = set()
-                for g in page_4grams:
-                    idx_list = substr_4gram_to_entries.get(g)
-                    if not idx_list:
-                        continue
-                    for e_idx in idx_list:
-                        if e_idx not in candidate_ids and e_idx not in substr_candidates:
-                            substr_candidates.add(e_idx)
-                for e_idx in substr_candidates:
-                    _atitle, exp_pg, _min_hits, q_fold = distinct_entries[e_idx]
-                    if abs(exp_pg - pnum) <= far_margin:
-                        continue
-                    q_len = len(q_fold)
-                    for cf in folded_non_leader:
-                        c_len = len(cf)
-                        shorter = q_len if q_len < c_len else c_len
-                        longer = c_len if q_len < c_len else q_len
-                        if shorter >= 4 and shorter / longer >= 0.55 and (q_fold in cf or cf in q_fold):
-                            candidate_ids.add(e_idx)
-                            break
-            matched_far = 0
-            for e_idx in candidate_ids:
-                atitle, exp_pg, _min_hits, _q_fold = distinct_entries[e_idx]
-                if abs(exp_pg - pnum) <= far_margin:
+                if _DOT_LEADER_RE.search(ln):
                     continue
-                if any(_line_similarity(atitle, ln) >= 0.80 for ln in top_lines):
-                    matched_far += 1
-                    if matched_far >= 3:
-                        toc_pages.add(pnum)
-                        break
+                c_fold = _fast_fold_clean(ln)
+                c_len = len(c_fold)
+                if c_len == 0:
+                    continue
+                c_tok_set = frozenset(_TOKEN_RE.findall(c_fold))
+                c_tok_cnt = len(c_tok_set)
+
+                # Single-line token candidate branch with exact rounding-safe prefix-seeding bounds
+                if c_tok_cnt > 0:
+                    min_line_hits = max(1, (1999 * c_tok_cnt + 5999) // 6000)
+                    present_toks = [
+                        tok
+                        for tok in c_tok_set
+                        if tok in token_to_entries and token_max_q[tok] >= min_line_hits
+                    ]
+                    max_possible = len(present_toks)
+                    if max_possible >= min_line_hits:
+                        inv_c_term = 0.30 / c_tok_cnt
+                        eligible: list[tuple[int, int, str]] = []
+                        for tok in present_toks:
+                            req_tok = max(
+                                min_line_hits,
+                                int(math.ceil(0.79994 / (0.70 / token_min_q[tok] + inv_c_term))),
+                            )
+                            if req_tok <= max_possible:
+                                eligible.append((len(token_to_entries[tok]), req_tok, tok))
+                        m_elig = len(eligible)
+                        if m_elig >= min_line_hits:
+                            eligible.sort()
+                            seen_tok_candidates: set[int] = set()
+                            for i_tok, (_plen, req_tok, tok) in enumerate(eligible):
+                                remaining = m_elig - i_tok
+                                if remaining < min_line_hits:
+                                    break
+                                if remaining < req_tok:
+                                    continue
+                                for e_idx in token_to_entries[tok]:
+                                    if e_idx in matched_far_entries or e_idx in seen_tok_candidates:
+                                        continue
+                                    seen_tok_candidates.add(e_idx)
+                                    ent = distinct_entries[e_idx]
+                                    if (
+                                        abs(ent.expected_page - pnum) <= far_margin
+                                        or ent.min_hits_080 > m_elig
+                                        or len(ent.token_set) < min_line_hits
+                                    ):
+                                        continue
+                                    if (
+                                        _precomputed_line_similarity(
+                                            ent.folded_text, ent.token_set, c_fold, c_tok_set
+                                        )
+                                        >= 0.80
+                                    ):
+                                        matched_far_entries.add(e_idx)
+                                        if len(matched_far_entries) >= 3:
+                                            break
+                                if len(matched_far_entries) >= 3:
+                                    break
+
+                # Single-line 4-gram substring branch ONLY when line length can reach >= 0.55 ratio
+                if len(matched_far_entries) < 3 and 4 <= c_len <= max_substr_line_len:
+                    seen_substr_ids: set[int] = set()
+                    for g in {c_fold[k : k + 4] for k in range(c_len - 3)}:
+                        idx_list = substr_4gram_to_entries.get(g)
+                        if not idx_list:
+                            continue
+                        for e_idx in idx_list:
+                            if e_idx in matched_far_entries or e_idx in seen_substr_ids:
+                                continue
+                            seen_substr_ids.add(e_idx)
+                            ent = distinct_entries[e_idx]
+                            if abs(ent.expected_page - pnum) <= far_margin:
+                                continue
+                            q_fold = ent.folded_text
+                            q_len = len(q_fold)
+                            shorter = q_len if q_len < c_len else c_len
+                            longer = c_len if q_len < c_len else q_len
+                            if (
+                                shorter >= 4
+                                and shorter / longer >= 0.55
+                                and (q_fold in c_fold or c_fold in q_fold)
+                                and _precomputed_line_similarity(
+                                    q_fold, ent.token_set, c_fold, c_tok_set
+                                )
+                                >= 0.80
+                            ):
+                                matched_far_entries.add(e_idx)
+                                if len(matched_far_entries) >= 3:
+                                    break
+                        if len(matched_far_entries) >= 3:
+                            break
+
+                if len(matched_far_entries) >= 3:
+                    toc_pages.add(pnum)
+                    break
     return toc_pages
 
 
@@ -1050,7 +1258,10 @@ def verify_outline_entries(
 
     toc_pages = _identify_outline_toc_pages(page_texts, entries, local_window=loc_w)
     page_cands_cache = _build_page_candidates_cache(page_frags, chrome_positions)
-    search_index = _build_outline_page_search_index(page_cands_cache, page_texts)
+    page_folded_cache = _build_page_folded_candidates_cache(page_cands_cache)
+    search_index = _build_outline_page_search_index(
+        page_cands_cache, page_texts, page_folded_cache=page_folded_cache
+    )
 
     entry_results: list[dict[str, Any]] = []
     anomalies: list[str] = []
@@ -1091,6 +1302,7 @@ def verify_outline_entries(
             "modal_body_size": modal_body_size,
             "page_labels_map": page_labels_map,
             "page_cands_cache": page_cands_cache,
+            "page_folded_cache": page_folded_cache,
         }
 
         lo = max(1, expected_page - loc_w)

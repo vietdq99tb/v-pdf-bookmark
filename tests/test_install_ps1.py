@@ -694,6 +694,7 @@ class TestSkillMdContract:
             or ('version = "1.3.0"' in pyproject_text)
             or ('version = "1.4.0"' in pyproject_text)
             or ('version = "1.4.1"' in pyproject_text)
+            or ('version = "1.4.2"' in pyproject_text)
         )
         assert '"pymupdf>=1.24"' in pyproject_text
         assert "pillow" not in pyproject_text.lower()
@@ -751,6 +752,7 @@ class TestSkillMdContract:
             ('version = "1.3.0"' in pyproject_text)
             or ('version = "1.4.0"' in pyproject_text)
             or ('version = "1.4.1"' in pyproject_text)
+            or ('version = "1.4.2"' in pyproject_text)
         )
         assert '"pymupdf>=1.24"' in pyproject_text
         assert "pillow" not in pyproject_text.lower()
@@ -890,7 +892,11 @@ class TestSkillMdContract:
         bilingual READMEs, hygiene rules, and exact 13/13 runtime file sync.
         """
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert ('version = "1.4.0"' in pyproject_text) or ('version = "1.4.1"' in pyproject_text)
+        assert (
+            ('version = "1.4.0"' in pyproject_text)
+            or ('version = "1.4.1"' in pyproject_text)
+            or ('version = "1.4.2"' in pyproject_text)
+        )
         assert '"pymupdf>=1.24"' in pyproject_text
         assert "pillow" not in pyproject_text.lower()
 
@@ -1014,7 +1020,7 @@ class TestSkillMdContract:
         import hashlib
 
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        assert 'version = "1.4.1"' in pyproject_text
+        assert ('version = "1.4.1"' in pyproject_text) or ('version = "1.4.2"' in pyproject_text)
         assert '"pymupdf>=1.24"' in pyproject_text
         assert "pillow" not in pyproject_text.lower()
 
@@ -1179,4 +1185,207 @@ class TestSkillMdContract:
             if p.is_file()
         )
         assert len(actual_files) == 13
+
+    def test_v142_packaging_schema_parity_and_ocr_diacritic_guidance_contract(
+        self, tmp_path: Path
+    ) -> None:
+        """T016 (US4 / FR-006, FR-011, FR-012, SC-005, SC-006): Verify v1.4.2 pyproject.toml,
+        sole core dependency pymupdf>=1.24 (0 Pillow), byte-for-byte outline-schema.json SHA-256
+        parity with 008 contract, SKILL.md and references/pdf-edge-cases.md OCR/diacritic/volume
+        contracts (preserving all historical contract tokens), bilingual READMEs, and exact 13/13
+        runtime file sync via scripts/install.ps1 -LiteralPath.
+        """
+        import hashlib
+
+        pyproject_bytes = (REPO_ROOT / "pyproject.toml").read_bytes()
+        assert not pyproject_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in pyproject_bytes
+        pyproject_text = pyproject_bytes.decode("utf-8")
+        assert 'version = "1.4.2"' in pyproject_text
+        assert '"pymupdf>=1.24"' in pyproject_text
+        assert "pillow" not in pyproject_text.lower()
+
+        # Byte-for-byte schema parity + pinned SHA-256 with specs/008-qa-tc06-v142-refinements contract
+        ref_schema_bytes = (REPO_ROOT / "references" / "outline-schema.json").read_bytes()
+        assert not ref_schema_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in ref_schema_bytes
+        assert (
+            hashlib.sha256(ref_schema_bytes).hexdigest()
+            == "7af0c57c95f3fc7add0ab036f8e577f0b26eede1b9b2b1b2370bbff71461426b"
+        )
+        v142_contract_schema = (
+            REPO_ROOT / "specs" / "008-qa-tc06-v142-refinements" / "contracts" / "outline-schema.json"
+        )
+        if v142_contract_schema.is_file():
+            assert ref_schema_bytes == v142_contract_schema.read_bytes()
+
+        # SKILL.md v1.4.2 OCR profile, --volume, and >= 180 DPI double-diacritic rules + hygiene
+        skill_bytes = SKILL_MD.read_bytes()
+        assert not skill_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in skill_bytes
+        skill_text = skill_bytes.decode("utf-8")
+        assert "import fitz" not in skill_text
+        assert "python3 " not in skill_text
+        assert ("Global.use_cls" in skill_text) or ("đứng thẳng" in skill_text), (
+            "SKILL.md missing Global.use_cls / upright Vietnamese protection guidance"
+        )
+        for token in (
+            "--ocr-lang latin",
+            "--ocr-lang vi",
+            "--volume",
+            "page_refs",
+            "filtered_other_volume_count",
+            "180 DPI",
+            "ệ",
+            "ễ",
+            "ậ",
+        ):
+            assert token in skill_text, f"SKILL.md missing v1.4.2 contract token: {token}"
+
+        # Preserve prior backward-compatible contract tokens in SKILL.md
+        for token in (
+            "trước khi hiển thị bản Xem trước (Preview) chờ người dùng xác nhận ghi",
+            "visual_toc_check_required",
+            "render_grid_check_visual_toc_before_ocr",
+            "is_ocr_layered",
+            "ocr_verification_required",
+            "TEXT_PRESERVE_IMAGES",
+            "localized_large_gap",
+            "detected_ordering",
+            "physical_page",
+            "sort-outline",
+            "italic",
+            "bold",
+            "color",
+            "#RRGGBB",
+            "styles_preserved",
+            "OneDrive",
+            "FILE_LOCKED",
+            "inspect-toc",
+            "--export-outline",
+            "degraded",
+            "existing_toc_review_required",
+            "inspect_existing_toc_first",
+            "uncovered_gaps",
+            "ux_flags",
+            "25 MB",
+            "64 MB",
+            "413",
+            "--format",
+            "--grid-cols",
+            "--grid-rows",
+            "--jpeg-quality",
+            "--mode toc",
+            "full_visual_sweep_required",
+            "300",
+            "100%",
+            "--outline",
+            "--local-window",
+            "±1",
+            "--job-dir",
+            "source_sha256",
+            "--max-depth None",
+            "4+",
+            "$tmpJob",
+            "--ocr-lang",
+            "--crop",
+            "--collapse-level",
+            "--recalibrate-offset",
+            "content_integrity_valid",
+        ):
+            assert token in skill_text, f"SKILL.md lost prior contract token: {token}"
+
+        # references/pdf-edge-cases.md v1.4.2 additions (QA-025, QA-027, QA-028)
+        edge_path = REPO_ROOT / "references" / "pdf-edge-cases.md"
+        edge_bytes = edge_path.read_bytes()
+        assert not edge_bytes.startswith(b"\xef\xbb\xbf")
+        assert b"\r\n" not in edge_bytes
+        edge_text = edge_bytes.decode("utf-8")
+        for token in (
+            "1.4.2",
+            "QA-025",
+            "QA-027",
+            "QA-028",
+            "Global.use_cls",
+            "PP-OCRv5",
+            "PP-OCRv6",
+            "180 DPI",
+            "ệ",
+            "ễ",
+            "ậ",
+            "--volume",
+            "101 (I)",
+            "141 (I), 1155 (II)",
+        ):
+            assert token in edge_text, f"references/pdf-edge-cases.md missing v1.4.2 token: {token}"
+
+        # Bilingual README.md and README.vi.md updated to v1.4.2 preserving milestones & 7 subcommands
+        for readme_name in ("README.md", "README.vi.md"):
+            rb = (REPO_ROOT / readme_name).read_bytes()
+            assert not rb.startswith(b"\xef\xbb\xbf"), f"{readme_name} must not have BOM"
+            assert b"\r\n" not in rb, f"{readme_name} must use LF"
+            rt = rb.decode("utf-8")
+            assert "1.4.2" in rt, f"{readme_name} missing version 1.4.2"
+            for qa_id in ("QA-025", "QA-027", "QA-028"):
+                assert qa_id in rt, f"{readme_name} missing {qa_id}"
+            for milestone in ("1.3.0", "1.4.0", "1.4.1", "QA-018", "QA-023", "QA-024", "QA-026"):
+                assert milestone in rt, f"{readme_name} lost prior milestone token: {milestone}"
+            for subcmd in (
+                "probe",
+                "inspect-toc",
+                "render-pages",
+                "verify-anchors",
+                "stitch-chunks",
+                "sort-outline",
+                "apply",
+            ):
+                assert f"`{subcmd}`" in rt, f"{readme_name} missing CLI subcommand `{subcmd}`"
+
+        # Exact 13/13 runtime file sync via scripts/install.ps1 -LiteralPath
+        ps_exe = _find_powershell()
+        target_dir = tmp_path / "Đóng gói [Skill v1.4.2]" / "v-pdf-bookmark"
+        proc = subprocess.run(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(INSTALL_PS1),
+                "-TargetDir",
+                str(target_dir),
+                "-Clean",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        receipt = json.loads(proc.stdout.strip())
+        assert receipt["status"] == "OK"
+        assert receipt["files_copied"] == 13
+        expected_13 = sorted(
+            [
+                "SKILL.md",
+                "scripts/vpdf_bookmark.py",
+                "scripts/_vn_encoding.py",
+                "scripts/_toc_sanitizer.py",
+                "scripts/_pdf_probe.py",
+                "scripts/_chunk_stitcher.py",
+                "scripts/_pdf_writer.py",
+                "scripts/ocr_chunk_worker.py",
+                "scripts/install.ps1",
+                "references/outline-schema.json",
+                "references/vietnamese-patterns.md",
+                "references/pdf-edge-cases.md",
+                "agents/openai.yaml",
+            ]
+        )
+        actual_files = sorted(
+            str(p.relative_to(target_dir)).replace("\\", "/")
+            for p in target_dir.rglob("*")
+            if p.is_file()
+        )
+        assert actual_files == expected_13
 

@@ -2607,4 +2607,1723 @@ class TestV141GlobalInvertedIndexCachedCandidatesAndCatalogCore:
         assert prose_rep["entry_results"][0]["matched_page"] is None
 
 
+class _AmbiguousTruthArray:
+    """Test double mimicking numpy.ndarray whose truthiness raises ValueError."""
+
+    def __init__(self, items):
+        self._items = list(items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __getitem__(self, idx):
+        return self._items[idx]
+
+    def __bool__(self) -> bool:
+        raise ValueError("The truth value of an array with more than one element is ambiguous")
+
+
+class TestV142RapidOcrArraySafetyAndProfiles:
+    """T003 (US1 / QA-027 CRITICAL / FR-003, FR-004, FR-005, FR-012, SC-002)."""
+
+    def test_parse_rapidocr_result_and_boxes_ambiguous_truth_array_0_1_3_elements(self) -> None:
+        from types import SimpleNamespace
+        import ocr_chunk_worker
+
+        # 0. None inputs return empty lists cleanly
+        assert ocr_chunk_worker._parse_rapidocr_result(None) == []
+        assert ocr_chunk_worker._parse_rapidocr_boxes(None) == []
+        assert ocr_chunk_worker._parse_rapidocr_result(SimpleNamespace(boxes=None, txts=None, scores=None)) == []
+        assert ocr_chunk_worker._parse_rapidocr_boxes(SimpleNamespace(boxes=None, txts=None, scores=None)) == []
+        assert ocr_chunk_worker._parse_rapidocr_result((None, 0.1)) == []
+        assert ocr_chunk_worker._parse_rapidocr_boxes((None, 0.1)) == []
+
+        sample_polys = [
+            _AmbiguousTruthArray([[10.0, 20.0], [110.0, 20.0], [110.0, 44.0], [10.0, 44.0]]),
+            _AmbiguousTruthArray([[12.0, 60.0], [140.0, 60.0], [140.0, 82.0], [12.0, 82.0]]),
+            _AmbiguousTruthArray([[15.0, 100.0], [200.0, 100.0], [200.0, 126.0], [15.0, 126.0]]),
+        ]
+        sample_txts = ["A phù dung", "Đương quy", "Cam thảo 101 (I)"]
+        sample_scores = [0.95, 0.91, 0.88]
+
+        for count in (0, 1, 3):
+            # rapidocr>=3.0 RapidOCROutput (.boxes / .txts / .scores as _AmbiguousTruthArray)
+            v3_out = SimpleNamespace(
+                boxes=_AmbiguousTruthArray(sample_polys[:count]),
+                txts=_AmbiguousTruthArray(sample_txts[:count]),
+                scores=_AmbiguousTruthArray(sample_scores[:count]),
+            )
+            res_lines = ocr_chunk_worker._parse_rapidocr_result(v3_out)
+            res_boxes = ocr_chunk_worker._parse_rapidocr_boxes(v3_out)
+            assert len(res_lines) == count
+            assert len(res_boxes) == count
+            if count >= 1:
+                assert res_lines[0] == ("A phù dung", 24.0, 20.0, 0.95)
+                assert res_boxes[0] == ("A phù dung", 10.0, 20.0, 110.0, 44.0, 0.95)
+            if count == 3:
+                assert res_lines[2] == ("Cam thảo 101 (I)", 26.0, 100.0, 0.88)
+                assert res_boxes[2] == ("Cam thảo 101 (I)", 15.0, 100.0, 200.0, 126.0, 0.88)
+
+            # rapidocr_onnxruntime v1.x (result_array, elapse) tuple & direct array
+            v1_entries = _AmbiguousTruthArray(
+                [(sample_polys[i], sample_txts[i], sample_scores[i]) for i in range(count)]
+            )
+            for v1_payload in ((v1_entries, 0.05), v1_entries):
+                v1_lines = ocr_chunk_worker._parse_rapidocr_result(v1_payload)
+                v1_boxes = ocr_chunk_worker._parse_rapidocr_boxes(v1_payload)
+                assert len(v1_lines) == count
+                assert len(v1_boxes) == count
+                if count >= 1:
+                    assert v1_lines[0][0] == "A phù dung"
+                    assert v1_boxes[0][0] == "A phù dung"
+
+    def test_init_rapidocr_engine_all_4_profiles_fallbacks_use_cls_false_and_thread_caps(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import ModuleType, SimpleNamespace
+        import ocr_chunk_worker
+
+        assert ocr_chunk_worker.VALID_OCR_LANGS == ("latin", "vi", "en", "ch")
+        parser = ocr_chunk_worker.build_parser()
+        args_vi = parser.parse_args(
+            ["--pdf", "d.pdf", "--pages", "1", "--out", "o.json", "--ocr-lang", "vi"]
+        )
+        assert args_vi.ocr_lang == "vi"
+
+        with pytest.raises(ValueError, match="--ocr-lang"):
+            ocr_chunk_worker._init_rapidocr_engine("fr", 2)
+
+        # 1. Simulate rapidocr 3.10.1 where PP-OCRv6 + LATIN fails, PP-OCRv5 MOBILE + LATIN succeeds,
+        #    PP-OCRv6 MEDIUM + VI succeeds, PP-OCRv5 MOBILE + EN succeeds, and CH succeeds.
+        calls: list[dict] = []
+
+        class _FakeLangRec:
+            LATIN = "latin"
+            VI = "vi"
+            EN = "en"
+            CH = "ch"
+
+        class _FakeOCRVersion:
+            PPOCRV4 = "PP-OCRv4"
+            PPOCRV5 = "PP-OCRv5"
+            PPOCRV6 = "PP-OCRv6"
+
+        class _FakeModelType:
+            MOBILE = "mobile"
+            MEDIUM = "medium"
+            SERVER = "server"
+
+        class _FakeRapidOCR310:
+            def __init__(self, params=None):
+                calls.append(dict(params or {}))
+                if params is None:
+                    raise AssertionError("Must NEVER fall back to bare RapidOCR() dropping Global.use_cls=False!")
+                assert params.get("Global.use_cls") is False
+                assert params.get("EngineConfig.onnxruntime.inter_op_num_threads") == 1
+                assert params.get("EngineConfig.onnxruntime.intra_op_num_threads") == 3
+                if (
+                    params.get("Rec.lang_type") == _FakeLangRec.LATIN
+                    and params.get("Rec.ocr_version") != _FakeOCRVersion.PPOCRV5
+                ):
+                    raise RuntimeError("PP-OCRv6 does not support latin")
+                self.params = dict(params)
+
+        fake_mod = ModuleType("rapidocr")
+        fake_mod.LangRec = _FakeLangRec
+        fake_mod.OCRVersion = _FakeOCRVersion
+        fake_mod.ModelType = _FakeModelType
+        fake_mod.RapidOCR = _FakeRapidOCR310
+        monkeypatch.setitem(sys.modules, "rapidocr", fake_mod)
+
+        eng_latin = ocr_chunk_worker._init_rapidocr_engine("latin", 3)
+        assert eng_latin.params["Global.use_cls"] is False
+        assert eng_latin.params["Det.ocr_version"] == "PP-OCRv5"
+        assert eng_latin.params["Det.model_type"] == "mobile"
+        assert eng_latin.params["Rec.ocr_version"] == "PP-OCRv5"
+        assert eng_latin.params["Rec.lang_type"] == "latin"
+        assert eng_latin.params["Rec.model_type"] == "mobile"
+
+        eng_vi = ocr_chunk_worker._init_rapidocr_engine("vi", 3)
+        assert eng_vi.params["Global.use_cls"] is False
+        assert eng_vi.params["Rec.ocr_version"] == "PP-OCRv6"
+        assert eng_vi.params["Rec.lang_type"] == "vi"
+        assert eng_vi.params["Rec.model_type"] == "medium"
+
+        eng_en = ocr_chunk_worker._init_rapidocr_engine("en", 3)
+        assert eng_en.params["Global.use_cls"] is False
+        assert eng_en.params["Rec.ocr_version"] == "PP-OCRv5"
+        assert eng_en.params["Rec.lang_type"] == "en"
+
+        eng_ch = ocr_chunk_worker._init_rapidocr_engine("ch", 3)
+        assert eng_ch.params["Global.use_cls"] is False
+        assert eng_ch.params["Rec.lang_type"] == "ch"
+
+        # 2. Simulate older rapidocr 3.x where PP-OCRv6 is unavailable -> "vi" falls back to "latin" PP-OCRv5
+        #    while preserving Global.use_cls=False and CPU thread caps on every attempt!
+        fb_calls: list[dict] = []
+
+        class _FakeOCRVersionNoV6:
+            PPOCRV4 = "PP-OCRv4"
+            PPOCRV5 = "PP-OCRv5"
+
+        class _FakeRapidOCRNoV6:
+            def __init__(self, params=None):
+                fb_calls.append(dict(params or {}))
+                assert params is not None
+                assert params.get("Global.use_cls") is False
+                assert params.get("EngineConfig.onnxruntime.intra_op_num_threads") == 2
+                assert params.get("EngineConfig.onnxruntime.inter_op_num_threads") == 1
+                if params.get("Rec.lang_type") == "vi":
+                    raise ValueError("vi model not supported on older rapidocr")
+                self.params = dict(params)
+
+        fake_mod_old = ModuleType("rapidocr")
+        fake_mod_old.LangRec = _FakeLangRec
+        fake_mod_old.OCRVersion = _FakeOCRVersionNoV6
+        fake_mod_old.ModelType = _FakeModelType
+        fake_mod_old.RapidOCR = _FakeRapidOCRNoV6
+        monkeypatch.setitem(sys.modules, "rapidocr", fake_mod_old)
+
+        eng_vi_fb = ocr_chunk_worker._init_rapidocr_engine("vi", 2)
+        assert eng_vi_fb.params["Global.use_cls"] is False
+        assert eng_vi_fb.params["Rec.lang_type"] == "latin"
+        assert eng_vi_fb.params["Rec.ocr_version"] == "PP-OCRv5"
+        assert all(c.get("Global.use_cls") is False and c.get("EngineConfig.onnxruntime.intra_op_num_threads") == 2 for c in fb_calls)
+
+        # 3. Simulate fallback all the way down to base_params (still preserves Global.use_cls=False + threads)
+        base_calls: list[dict] = []
+
+        class _FakeRapidOCRBaseOnly:
+            def __init__(self, params=None):
+                base_calls.append(dict(params or {}))
+                assert params is not None
+                assert params.get("Global.use_cls") is False
+                assert params.get("EngineConfig.onnxruntime.intra_op_num_threads") == 4
+                assert params.get("EngineConfig.onnxruntime.inter_op_num_threads") == 1
+                if "Rec.lang_type" in params or "Rec.ocr_version" in params:
+                    raise RuntimeError("Force base_params fallback")
+                self.params = dict(params)
+
+        fake_mod_base = ModuleType("rapidocr")
+        fake_mod_base.LangRec = _FakeLangRec
+        fake_mod_base.OCRVersion = _FakeOCRVersion
+        fake_mod_base.ModelType = _FakeModelType
+        fake_mod_base.RapidOCR = _FakeRapidOCRBaseOnly
+        monkeypatch.setitem(sys.modules, "rapidocr", fake_mod_base)
+
+        eng_base = ocr_chunk_worker._init_rapidocr_engine("latin", 4)
+        assert eng_base.params == {
+            "Global.use_cls": False,
+            "EngineConfig.onnxruntime.intra_op_num_threads": 4,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        }
+        assert len(base_calls) >= 2
+        assert all(c["Global.use_cls"] is False for c in base_calls)
+
+        # 4. Simulate rapidocr ImportError -> rapidocr_onnxruntime v1.x fallback enforcing use_angle_cls=False + threads
+        legacy_calls: list[dict] = []
+
+        class _FakeLegacyRapidOCR:
+            def __init__(self, **kwargs):
+                legacy_calls.append(dict(kwargs))
+                self.kwargs = dict(kwargs)
+
+        fake_legacy_mod = ModuleType("rapidocr_onnxruntime")
+        fake_legacy_mod.RapidOCR = _FakeLegacyRapidOCR
+        monkeypatch.setitem(sys.modules, "rapidocr", None)
+        monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_legacy_mod)
+
+        eng_legacy = ocr_chunk_worker._init_rapidocr_engine("latin", 2)
+        assert eng_legacy.kwargs == {
+            "use_angle_cls": False,
+            "intra_op_num_threads": 2,
+            "inter_op_num_threads": 1,
+        }
+
+        # 5. Verify both _build_rapidocr_callable and _build_rapidocr_box_callable wire through _init_rapidocr_engine
+        fake_pil = ModuleType("PIL")
+        fake_pil_image = ModuleType("PIL.Image")
+        fake_pil_image.open = lambda bio: "FAKE_IMG"
+        fake_pil.Image = fake_pil_image
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_pil_image)
+
+        init_calls: list[tuple[str, int]] = []
+
+        def _fake_init(ocr_lang: str, max_threads: int):
+            init_calls.append((ocr_lang, max_threads))
+            return lambda _img: SimpleNamespace(
+                boxes=_AmbiguousTruthArray([[[5.0, 10.0], [85.0, 10.0], [85.0, 30.0], [5.0, 30.0]]]),
+                txts=_AmbiguousTruthArray(["A phù dung"]),
+                scores=_AmbiguousTruthArray([0.96]),
+            )
+
+        monkeypatch.setattr(ocr_chunk_worker, "_init_rapidocr_engine", _fake_init)
+        band_fn = ocr_chunk_worker._build_rapidocr_callable(ocr_lang="vi", max_threads=2)
+        box_fn = ocr_chunk_worker._build_rapidocr_box_callable(ocr_lang="vi", max_threads=2)
+        assert init_calls == [("vi", 2), ("vi", 2)]
+        assert band_fn(b"png", "top", 1) == [("A phù dung", 20.0, 10.0, 0.96)]
+        assert box_fn(b"png", "full", 1) == [("A phù dung", 5.0, 10.0, 85.0, 30.0, 0.96)]
+
+    def test_preserved_page_level_180_retry_in_headings_and_toc_with_vi_profile(
+        self, tmp_path: Path
+    ) -> None:
+        import ocr_chunk_worker
+
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 112), False)
+        pix.set_rect(pix.irect, (255, 255, 255))
+        white_png = pix.tobytes("png")
+        pdf_path = tmp_path / "vi_profile_180_retry.pdf"
+        doc = pymupdf.open()
+        for _ in range(2):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_image(pg.rect, stream=white_png, keep_proportion=False)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        # Headings mode: p.1 upright Vietnamese ("A phù dung", conf 0.94 -> no retry),
+        # p.2 upside-down (conf 0.41 < 0.65 -> retries top_180 -> conf 0.93 -> rotated_180_pages == [2])
+        def _band_fn(_png: bytes, band: str, pnum: int):
+            if band == "top":
+                if pnum == 1:
+                    return [
+                        ("A phù dung", 30.0, 50.0, 0.94),
+                        ("Mô tả dược liệu thân bài dòng 1", 14.0, 100.0, 0.92),
+                        ("Mô tả dược liệu thân bài dòng 2", 14.0, 125.0, 0.91),
+                    ]
+                return [("upside down noise", 14.0, 50.0, 0.41)]
+            if band == "top_180":
+                return [
+                    ("Chương 2: Đương quy", 30.0, 50.0, 0.93),
+                    ("Nội dung thân bài dòng 1", 14.0, 100.0, 0.92),
+                ]
+            return [(str(pnum), 12.0, 10.0, 0.95)]
+
+        chunk = ocr_chunk_worker.run_ocr_chunk(
+            pdf_path=pdf_path,
+            pages_spec="1-2",
+            out_path=tmp_path / "vi_headings.json",
+            ocr_lang="vi",
+            cache_dir=tmp_path / "cache_h",
+            ocr_fn=_band_fn,
+        )
+        assert chunk["ocr_lang"] == "vi"
+        assert chunk["rotated_180_pages"] == [2]
+        assert any(c["title"] == "A phù dung" and c["page"] == 1 for c in chunk["candidates"])
+        assert any(c["title"] == "Chương 2: Đương quy" and c["page"] == 2 for c in chunk["candidates"])
+
+        # ToC mode: p.1 upright ("A phù dung 101"), p.2 upside-down (<0.65) -> retries full_180
+        def _box_fn(_png: bytes, band: str, pnum: int):
+            if band == "full":
+                if pnum == 1:
+                    return [("A phù dung 101", 80.0, 120.0, 500.0, 145.0, 0.95)]
+                return [("gibberish", 80.0, 120.0, 400.0, 145.0, 0.38)]
+            if band == "full_180":
+                return [("Đương quy 125", 80.0, 120.0, 500.0, 145.0, 0.92)]
+            return []
+
+        draft = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1-2",
+            out_path=tmp_path / "vi_toc.json",
+            ocr_lang="vi",
+            cache_dir=tmp_path / "cache_t",
+            ocr_box_fn=_box_fn,
+        )
+        assert draft["ocr_lang"] == "vi"
+        assert draft["rotated_180_pages"] == [2]
+        assert [(ln["title"], ln["printed_page"]) for ln in draft["toc_draft_lines"]] == [
+            ("A phù dung", "101"),
+            ("Đương quy", "125"),
+        ]
+
+
+class TestV142DenseProseLineByLineVerification:
+    """T008 (US2 / QA-025 reopened / FR-001, FR-002, FR-011, FR-012, SC-001)."""
+
+    def test_precomputed_line_similarity_and_folded_cache_parity_and_backward_compat(self) -> None:
+        from _chunk_stitcher import (
+            PrecomputedCandidateFold,
+            PrecomputedOutlineEntry,
+            _TOKEN_RE,
+            _best_page_match,
+            _build_page_candidates_cache,
+            _build_page_folded_candidates_cache,
+            _fast_fold_clean,
+            _line_similarity,
+            _precomputed_line_similarity,
+        )
+        from _vn_encoding import clean_title, strip_vietnamese_diacritics
+
+        assert PrecomputedOutlineEntry._fields == (
+            "clean_text",
+            "expected_page",
+            "min_hits_080",
+            "folded_text",
+            "token_set",
+        )
+        assert PrecomputedCandidateFold._fields == (
+            "has_dot_leader",
+            "folded_text",
+            "token_set",
+        )
+
+        # Verify _fast_fold_clean exact parity against strip_vietnamese_diacritics(clean_title(...))
+        for sample in (
+            "",
+            "  Chương 1: Cây Đương Quy  12",
+            "Mục lục .... 45",
+            "Cây thuốc . . 88",
+            "Bạch chỉ ---- 12",
+            "Ghi chú ___ 9",
+            "Tiêu đề\u00a0khác\t2020 - 2025",
+            "Chương 4 ∙∙ Phân tích",
+            "a\u0301 đ Đ Ư Ơ Ă Â Ê Ô Ự Ệ Ặ",
+            "Cây bạch truật vùng núi.",
+            "Cây\\u0020thuốc",
+        ):
+            assert _fast_fold_clean(sample) == strip_vietnamese_diacritics(clean_title(sample)), sample
+
+        pairs = [
+            ("Cây bạch truật vùng núi", "Cây bạch truật vùng núi"),
+            ("Cây bạch truật", "12. Cây bạch truật vùng núi"),
+            ("Cây bạch truật vùng núi cao", "Cây bạch truật"),
+            ("Kiến trúc", "xKien trucy"),
+            ("Phân tích", "Phan tic"),
+            ("1. Cây lá hoa nam mùa xuân hạ", "1. Cây lá hoa nam mùa thu đông"),
+            ("a b c d e f g", "a b c d e"),  # 5/7 * 0.70 + 1.0 * 0.30 = 0.8000 exact boundary
+            ("a b c", "a b c d e f g h i"),  # 1.0 * 0.70 + 3/9 * 0.30 = 0.8000 exact boundary
+            ("####", "####"),
+            ("", "Cây thuốc"),
+            ("Cây thuốc", ""),
+        ]
+        for q, c in pairs:
+            qf = strip_vietnamese_diacritics(clean_title(q))
+            qt = frozenset(_TOKEN_RE.findall(qf))
+            cf = strip_vietnamese_diacritics(clean_title(c))
+            ct = frozenset(_TOKEN_RE.findall(cf))
+            assert _precomputed_line_similarity(qf, qt, cf, ct) == _line_similarity(q, c), (q, c)
+
+        def _mk(text: str, y0: float, sz: float = 14.0, bold: bool = True) -> dict:
+            return {
+                "x0": 72.0,
+                "y0": y0,
+                "x1": 420.0,
+                "y1": y0 + sz + 2.0,
+                "text": text,
+                "font_size": sz,
+                "is_bold": bold,
+                "dir": (1.0, 0.0),
+            }
+
+        page_frags = {
+            1: (
+                842.0,
+                [
+                    _mk("Mục lục chấm dẫn ...... 12", 60.0, 11.0, False),
+                    _mk("Chuyên luận Cây Đương Quy Nam", 110.0, 16.0, True),
+                    _mk("Và (Cây)", 180.0, 16.0, True),
+                ],
+            ),
+            2: (
+                842.0,
+                [
+                    _mk("Chuyên luận Cây Bạch Chỉ Rừng", 110.0, 16.0, True),
+                ],
+            ),
+        }
+        page_texts = {p: [f["text"] for f in frags] for p, (_h, frags) in page_frags.items()}
+        cands_cache = _build_page_candidates_cache(page_frags, set())
+        # Verify 6-tuple backward compatibility preserved on _build_page_candidates_cache
+        assert all(len(c) == 6 for c in cands_cache[1])
+
+        folded_cache = _build_page_folded_candidates_cache(cands_cache)
+        assert set(folded_cache.keys()) == {1, 2}
+        assert len(folded_cache[1]) == len(cands_cache[1])
+        assert folded_cache[1][0] == (True, "", frozenset())
+        assert folded_cache[1][0].has_dot_leader is True
+        assert folded_cache[1][0].folded_text == ""
+        assert folded_cache[1][0].token_set == frozenset()
+
+        lazy_folded_cache: dict[int, list[PrecomputedCandidateFold]] = {}
+        for query, corr in (
+            ("Chuyên luận Cây Đương Quy Nam", False),
+            ("Chuyên luận Cây Bạch Chỉ Rừng", False),
+            ("Và", True),
+            ("Mục lục chấm dẫn", False),
+        ):
+            res_direct = _best_page_match(
+                query,
+                page_texts,
+                set(),
+                [1, 2],
+                page_frags=page_frags,
+                chrome_positions=set(),
+                modal_body_size=11.0,
+                require_heading_corroboration=corr,
+            )
+            res_cached_no_fold = _best_page_match(
+                query,
+                page_texts,
+                set(),
+                [1, 2],
+                page_frags=page_frags,
+                chrome_positions=set(),
+                modal_body_size=11.0,
+                page_cands_cache=cands_cache,
+                require_heading_corroboration=corr,
+            )
+            res_cached_folded = _best_page_match(
+                query,
+                page_texts,
+                set(),
+                [1, 2],
+                page_frags=page_frags,
+                chrome_positions=set(),
+                modal_body_size=11.0,
+                page_cands_cache=cands_cache,
+                page_folded_cache=folded_cache,
+                require_heading_corroboration=corr,
+            )
+            res_lazy_folded = _best_page_match(
+                query,
+                page_texts,
+                set(),
+                [1, 2],
+                page_frags=page_frags,
+                chrome_positions=set(),
+                modal_body_size=11.0,
+                page_cands_cache=cands_cache,
+                page_folded_cache=lazy_folded_cache,
+                require_heading_corroboration=corr,
+            )
+            assert res_direct == res_cached_no_fold == res_cached_folded == res_lazy_folded
+        assert set(lazy_folded_cache.keys()) == {1, 2}
+
+    def test_dense_prose_400p_1500_entries_toc_parity_under_5s_and_cli_parity(
+        self, tmp_path: Path
+    ) -> None:
+        import time
+
+        from _chunk_stitcher import (
+            _DOT_LEADER_RE,
+            _TOC_HEADER_RE,
+            _identify_outline_toc_pages,
+            _line_similarity,
+            verify_outline_entries,
+        )
+        from _vn_encoding import clean_title, strip_vietnamese_diacritics
+        from conftest import _insert_vn_text
+
+        # Dense botanical prose lines sharing common tokens ("cây", "lá", "hoa", "nam", "1", "2", "3")
+        # across 36 prose lines/page that previously caused page-aggregated token explosion (~920s).
+        prose_templates = [
+            "Mô tả thực vật học dòng {k}: cây thân thảo mọc hoang ở vùng núi cao Việt Nam có lá đơn {m3}.",
+            "Đặc điểm hình thái dòng {k}: hoa nhỏ màu trắng mọc thành cụm ở kẽ lá mùa nam {m2} tháng {m3}.",
+            "Thành phần hóa học dòng {k}: rễ và thân cây chứa tinh dầu thơm dùng làm thuốc nam phần {m3}.",
+            "Công dụng dân gian dòng {k}: sắc nước uống từ lá hoa cây thuốc nam liều {m3} đến {m4} gam.",
+        ]
+        # Build 420-page in-memory dense-prose dataset + >= 1,500 outline entries + 3 leaderless ToC pages
+        total_pages = 420
+        entries: list[dict] = [
+            {"level": 1, "title": "Trang bìa", "page": 1},
+            {"level": 1, "title": "Vần C", "page": 4},
+        ]
+        page_texts: dict[int, list[str]] = {}
+        page_frags: dict[int, tuple[float, list[dict]]] = {}
+
+        # Generate 4 monograph headings per body page (417 * 4 = 1,668 entries) sharing common words
+        # ("cây", "lá", "hoa", "nam", "loài") with zero-padded per-page botanical genus/region tokens
+        # so cross-page headings neither collide by substring nor exceed the 0.65 local match floor.
+        body_headings: dict[int, list[str]] = {}
+        entry_num = 1
+        for p in range(4, total_pages + 1):
+            heads = [
+                f"{entry_num:04d}. Cây lá hoa nam chi{p:04d} loài alpha{p:04d} vùng{p:04d}",
+                f"{entry_num + 1:04d}. Cây lá hoa nam chi{p:04d} loài beta{p:04d} vùng{p:04d}",
+                f"{entry_num + 2:04d}. Cây lá hoa nam chi{p:04d} loài gamma{p:04d} vùng{p:04d}",
+                f"{entry_num + 3:04d}. Cây lá hoa nam chi{p:04d} loài delta{p:04d} vùng{p:04d}",
+            ]
+            entry_num += 4
+            body_headings[p] = heads
+            for h in heads:
+                entries.append({"level": 2, "title": h, "page": p})
+
+        # Add 1 shifted entry (expected p.6, actual p.5 -> drift -1) and 1 misplaced entry (expected p.99, actual p.6)
+        entries[6]["page"] = 6    # belongs to p.5 -> shifted -1
+        entries[10]["page"] = 99  # belongs to p.6 -> misplaced far away
+        entries.append({"level": 2, "title": "Mục không tồn tại zzz999", "page": 200})
+        assert len(entries) >= 1500
+
+        # Pages 1..3: Genuine leaderless ToC pages (NO "MỤC LỤC" header, NO dot leaders, >= 4 distant matches each)
+        for toc_p, target_base in ((1, 40), (2, 160), (3, 300)):
+            page_texts[toc_p] = [
+                body_headings[target_base][0],
+                body_headings[target_base + 10][1],
+                body_headings[target_base + 20][2],
+                body_headings[target_base + 30][3],
+                "Ghi chú tra cứu dược liệu cổ truyền Việt Nam",
+            ]
+
+        # Pages 4..420: 4 monograph headings + 36 dense prose lines = 40 lines/page!
+        for p in range(4, total_pages + 1):
+            lines_p = list(body_headings[p])
+            for k in range(36):
+                tmpl = prose_templates[(p + k) % 4]
+                lines_p.append(
+                    tmpl.format(k=k + 1, m2=(k % 2) + 1, m3=(k % 3) + 1, m4=(k % 3) + 2)
+                )
+            page_texts[p] = lines_p
+
+        # 1. Exact brute-force line-by-line parity check on a representative slice
+        #    (pages 1..3 leaderless ToC + 8 dense prose body pages including boundary pages)
+        parity_pages = {p: page_texts[p] for p in [1, 2, 3, 4, 5, 6, 40, 160, 250, 300, 420]}
+
+        def _bruteforce_toc(p_texts, ents, local_window=2):
+            far_margin = max(3, int(local_window))
+            distinct = []
+            seen = set()
+            for e in ents:
+                ct = clean_title(str(e.get("title", "")))
+                if len(ct) < 4:
+                    continue
+                f = strip_vietnamese_diacritics(ct)
+                if not f or f in seen:
+                    continue
+                seen.add(f)
+                distinct.append((ct, int(e.get("page", 1))))
+            out = set()
+            for pnum, lns in p_texts.items():
+                if any(_TOC_HEADER_RE.match(ln) for ln in lns[:4]):
+                    out.add(pnum)
+                    continue
+                if len(lns) >= 4 and sum(1 for ln in lns if _DOT_LEADER_RE.search(ln)) >= 3:
+                    out.add(pnum)
+                    continue
+                if len(distinct) >= 3 and len(lns) >= 3:
+                    top_lns = lns[:40]
+                    matched = 0
+                    for atitle, exp_pg in distinct:
+                        if abs(exp_pg - pnum) <= far_margin:
+                            continue
+                        if any(_line_similarity(atitle, ln) >= 0.80 for ln in top_lns):
+                            matched += 1
+                            if matched >= 3:
+                                out.add(pnum)
+                                break
+            return out
+
+        expected_toc_slice = _bruteforce_toc(parity_pages, entries, local_window=2)
+        actual_toc_slice = _identify_outline_toc_pages(parity_pages, entries, local_window=2)
+        assert expected_toc_slice == {1, 2, 3}
+        assert actual_toc_slice == expected_toc_slice
+
+        # 2. Full 420-page × 40-line dense-prose benchmark: _identify_outline_toc_pages + in-memory verify_outline_entries < 5.0s!
+        t_toc0 = time.perf_counter()
+        actual_toc_full = _identify_outline_toc_pages(page_texts, entries, local_window=2)
+        dt_toc = time.perf_counter() - t_toc0
+        assert actual_toc_full == {1, 2, 3}
+        assert dt_toc < 2.0, f"_identify_outline_toc_pages on 420p dense prose took {dt_toc:.2f}s (must be < 2.0s)"
+
+        # Build lightweight in-memory mock Document feeding pre-extracted dense-prose fragments into verify_outline_entries
+        # so we benchmark pure in-memory verification runtime (< 5.0s per SC-001) on 420p × 36-40 lines × 1,671 entries!
+        for p, lns in page_texts.items():
+            frags_p = []
+            for idx_l, ln in enumerate(lns):
+                is_head = p >= 4 and idx_l < 4
+                y0 = 60.0 + idx_l * 18.0
+                sz = 15.0 if is_head else 11.0
+                frags_p.append(
+                    {
+                        "x0": 72.0,
+                        "y0": y0,
+                        "x1": 520.0,
+                        "y1": y0 + sz,
+                        "text": ln,
+                        "font_size": sz,
+                        "is_bold": is_head,
+                        "dir": (1.0, 0.0),
+                    }
+                )
+            page_frags[p] = (842.0, frags_p)
+
+        import _chunk_stitcher
+
+        class _FakeRect:
+            height = 842.0
+
+        class _FakePage:
+            def __init__(self, pnum: int):
+                self.pnum = pnum
+                self.rect = _FakeRect()
+
+        class _FakeDoc:
+            def __init__(self, n_pages: int):
+                self.page_count = n_pages
+                self._pages = [_FakePage(i + 1) for i in range(n_pages)]
+
+            def __getitem__(self, idx: int):
+                return self._pages[idx]
+
+        orig_extract = _chunk_stitcher._extract_decoded_fragments
+        orig_labels = _chunk_stitcher.get_page_labels_safe
+        _chunk_stitcher._extract_decoded_fragments = lambda pg: page_frags[pg.pnum][1]
+        _chunk_stitcher.get_page_labels_safe = lambda _d: []
+        try:
+            outline_doc = {
+                "schema_version": "1.0",
+                "source_pdf": str(tmp_path / "dense_420p.pdf"),
+                "extraction_tier": "printed_toc",
+                "chunked": False,
+                "confidence": "medium",
+                "entries": entries,
+            }
+            t_v0 = time.perf_counter()
+            rep = verify_outline_entries(
+                _FakeDoc(total_pages),  # type: ignore[arg-type]
+                outline_doc,
+                source_pdf=tmp_path / "dense_420p.pdf",
+                local_window=2,
+                wide_window=25,
+            )
+            dt_verify = time.perf_counter() - t_v0
+        finally:
+            _chunk_stitcher._extract_decoded_fragments = orig_extract
+            _chunk_stitcher.get_page_labels_safe = orig_labels
+
+        assert dt_verify < 5.0, f"In-memory verify_outline_entries on 420p dense prose took {dt_verify:.2f}s (must be < 5.0s)"
+        assert rep["entries_checked"] == len(entries)
+        assert rep["exact_count"] == len(entries) - 5  # minus Trang bìa, Vần C, 1 shifted, 1 misplaced, 1 unmatched
+        assert rep["shifted_count"] == 1
+        assert rep["misplaced_count"] == 1
+        assert rep["unmatched_count"] == 3
+        assert rep["entry_results"][6]["status"] == "shifted"
+        assert rep["entry_results"][6]["matched_page"] == 5
+        assert rep["entry_results"][10]["status"] == "misplaced"
+        assert rep["entry_results"][10]["matched_page"] == 6
+
+        # 3. End-to-end verify-anchors --outline CLI parity on a real synthetic dense-prose PDF
+        cli_pdf = tmp_path / "dense_prose_cli_20p.pdf"
+        doc = pymupdf.open()
+        for p in range(1, 21):
+            pg = doc.new_page(width=595, height=842)
+            if p == 1:
+                # Leaderless ToC page
+                _insert_vn_text(pg, (72, 80), "1. Cây lá hoa nam Đương quy thảo", fontsize=11)
+                _insert_vn_text(pg, (72, 102), "2. Cây lá hoa nam Bạch truật núi", fontsize=11)
+                _insert_vn_text(pg, (72, 124), "3. Cây lá hoa nam Sâm ngọc linh", fontsize=11)
+                _insert_vn_text(pg, (72, 146), "4. Cây lá hoa nam Hoàng kỳ bắc", fontsize=11)
+            else:
+                if p == 5:
+                    _insert_vn_text(pg, (72, 75), "1. Cây lá hoa nam Đương quy thảo", fontsize=15, bold=True)
+                elif p == 9:
+                    _insert_vn_text(pg, (72, 75), "2. Cây lá hoa nam Bạch truật núi", fontsize=15, bold=True)
+                elif p == 14:
+                    _insert_vn_text(pg, (72, 75), "3. Cây lá hoa nam Sâm ngọc linh", fontsize=15, bold=True)
+                elif p == 18:
+                    _insert_vn_text(pg, (72, 75), "4. Cây lá hoa nam Hoàng kỳ bắc", fontsize=15, bold=True)
+                for row in range(36):
+                    pg.insert_text(
+                        (72, 110 + row * 18),
+                        f"Van xuoi duoc lieu dong {row + 1}: cay la hoa nam 1 2 3 trang {p}.",
+                        fontname="helv",
+                        fontsize=10,
+                    )
+        doc.save(str(cli_pdf))
+        doc.close()
+
+        cli_outline = {
+            "schema_version": "1.0",
+            "source_pdf": str(cli_pdf),
+            "extraction_tier": "printed_toc",
+            "chunked": False,
+            "confidence": "medium",
+            "entries": [
+                {"level": 1, "title": "1. Cây lá hoa nam Đương quy thảo", "page": 5},
+                {"level": 1, "title": "2. Cây lá hoa nam Bạch truật núi", "page": 8},   # shifted +1 -> p.9
+                {"level": 1, "title": "3. Cây lá hoa nam Sâm ngọc linh", "page": 4},   # misplaced -> p.14
+                {"level": 1, "title": "4. Cây lá hoa nam Hoàng kỳ bắc", "page": 18},
+            ],
+        }
+        outline_f = tmp_path / "cli_dense_outline.json"
+        outline_f.write_text(json.dumps(cli_outline, ensure_ascii=False, indent=2), encoding="utf-8")
+        out_f = tmp_path / "cli_dense_report.json"
+
+        proc = _run_cli(
+            "verify-anchors",
+            "--pdf",
+            str(cli_pdf),
+            "--outline",
+            str(outline_f),
+            "--local-window",
+            "2",
+            "--out",
+            str(out_f),
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        cli_rep = json.loads(out_f.read_text(encoding="utf-8"))
+        with pymupdf.open(str(cli_pdf)) as d:
+            direct_rep = verify_outline_entries(d, cli_outline, source_pdf=cli_pdf, local_window=2)
+        assert cli_rep == direct_rep
+        assert cli_rep["exact_count"] == 2
+        assert cli_rep["shifted_count"] == 1
+        assert cli_rep["misplaced_count"] == 1
+        assert cli_rep["unmatched_count"] == 0
+        assert all(r["matched_page"] != 1 for r in cli_rep["entry_results"])
+
+    def test_covering_fourgrams_exact_55_percent_prefix_coverage(self) -> None:
+        from _chunk_stitcher import _covering_fourgrams
+
+        def _unique_4gram_str(n: int) -> str:
+            raw = "".join(f"{chr(97 + (i // 100))}{i % 100:02d}" for i in range((n // 3) + 2))
+            s = raw[:n]
+            assert len(s) == n
+            assert len({s[k : k + 4] for k in range(n - 3)}) == n - 3
+            return s
+
+        # Explicit IEEE 754 float-ceil overshoot lengths: 0.55 * q_len slightly exceeds exact integer
+        for q_len, c_len in ((100, 55), (180, 99), (200, 110)):
+            assert c_len / q_len == 0.55
+            q_fold = _unique_4gram_str(q_len)
+            grams = _covering_fourgrams(q_fold)
+            assert grams, f"Expected non-empty 4-grams for q_len={q_len}"
+            prefix = q_fold[:c_len]
+            assert any(g in prefix for g in grams), (
+                f"_covering_fourgrams missed exact 55% prefix for q_len={q_len}, c_len={c_len}"
+            )
+
+        # Exhaustive check across q_len in [4..220]: every >=55% prefix/substring shares a 4-gram
+        for q_len in range(4, 221):
+            q_fold = _unique_4gram_str(q_len)
+            grams = _covering_fourgrams(q_fold)
+            assert grams
+            min_exact = max(4, (11 * q_len + 19) // 20)
+            for c_len in range(4, q_len + 1):
+                if c_len / q_len >= 0.55:
+                    prefix = q_fold[:c_len]
+                    assert any(g in prefix for g in grams), (
+                        f"Missing covering 4-gram in prefix for q_len={q_len}, c_len={c_len}"
+                    )
+            if min_exact / q_len >= 0.55:
+                for start in range(0, q_len - min_exact + 1):
+                    sub = q_fold[start : start + min_exact]
+                    assert any(g in sub for g in grams), (
+                        f"Missing covering 4-gram in substring [{start}:{start + min_exact}] for q_len={q_len}"
+                    )
+
+    def test_identify_outline_toc_pages_exact_55_percent_prefix_parity(self) -> None:
+        from _chunk_stitcher import (
+            _DOT_LEADER_RE,
+            _TOC_HEADER_RE,
+            _TOKEN_RE,
+            _fast_fold_clean,
+            _identify_outline_toc_pages,
+            _line_similarity,
+        )
+        from _vn_encoding import clean_title, strip_vietnamese_diacritics
+
+        # Build three 100-char titles whose exact 55-char prefixes have low token overlap (< min_hits_080)
+        # so substring matching (55/100 == 0.55) is strictly decisive.
+        titles_100: list[str] = []
+        prefixes_55: list[str] = []
+        for idx in range(3):
+            p_ch = chr(ord("a") + idx)
+            s_ch = chr(ord("m") + idx)
+            tok1 = "".join(f"{p_ch}{k:02d}" for k in range(9))  # 27 chars
+            tok2 = "".join(f"{p_ch}{k:02d}" for k in range(9, 18))  # 27 chars
+            prefix = f"{tok1} {tok2}"  # 55 chars, 2 tokens
+            suffix = "".join(f" {s_ch}{k:01x}" for k in range(15))  # 45 chars, 15 tokens
+            title = prefix + suffix  # 100 chars, 17 tokens
+            assert len(_fast_fold_clean(title)) == 100
+            assert len(_fast_fold_clean(prefix)) == 55
+            assert len(_fast_fold_clean(prefix)) / len(_fast_fold_clean(title)) == 0.55
+            q_toks = set(_TOKEN_RE.findall(_fast_fold_clean(title)))
+            c_toks = set(_TOKEN_RE.findall(_fast_fold_clean(prefix)))
+            tok_only_score = 0.70 * (len(q_toks & c_toks) / len(q_toks)) + 0.30 * (
+                len(q_toks & c_toks) / len(c_toks)
+            )
+            assert tok_only_score < 0.50
+            assert _line_similarity(title, prefix) == 1.0
+            titles_100.append(title)
+            prefixes_55.append(prefix)
+
+        # Build three 180-char titles whose exact 99-char prefixes have low token overlap (< min_hits_080)
+        # so substring matching (99/180 == 0.55) is strictly decisive.
+        titles_180: list[str] = []
+        prefixes_99: list[str] = []
+        suffix_alphabet = "0123456789abcdefghijklmnopq"
+        assert len(suffix_alphabet) == 27
+        for idx in range(3):
+            p_ch = chr(ord("d") + idx)
+            s_ch = chr(ord("p") + idx)
+            tok1 = "".join(f"{p_ch}{k:02d}" for k in range(11))  # 33 chars
+            tok2 = "".join(f"{p_ch}{k:02d}" for k in range(11, 21)) + f"{p_ch}x"  # 32 chars
+            tok3 = "".join(f"{p_ch}{k:02d}" for k in range(21, 31)) + f"{p_ch}y"  # 32 chars
+            prefix = f"{tok1} {tok2} {tok3}"  # 99 chars, 3 tokens
+            suffix = "".join(f" {s_ch}{ch}" for ch in suffix_alphabet)  # 81 chars, 27 tokens
+            title = prefix + suffix  # 180 chars, 30 tokens
+            assert len(_fast_fold_clean(title)) == 180
+            assert len(_fast_fold_clean(prefix)) == 99
+            assert len(_fast_fold_clean(prefix)) / len(_fast_fold_clean(title)) == 0.55
+            q_toks = set(_TOKEN_RE.findall(_fast_fold_clean(title)))
+            c_toks = set(_TOKEN_RE.findall(_fast_fold_clean(prefix)))
+            tok_only_score = 0.70 * (len(q_toks & c_toks) / len(q_toks)) + 0.30 * (
+                len(q_toks & c_toks) / len(c_toks)
+            )
+            assert tok_only_score < 0.50
+            assert _line_similarity(title, prefix) == 1.0
+            titles_180.append(title)
+            prefixes_99.append(prefix)
+
+        entries = [
+            {"level": 1, "title": titles_100[0], "page": 20},
+            {"level": 1, "title": titles_100[1], "page": 40},
+            {"level": 1, "title": titles_100[2], "page": 60},
+            {"level": 1, "title": titles_180[0], "page": 80},
+            {"level": 1, "title": titles_180[1], "page": 100},
+            {"level": 1, "title": titles_180[2], "page": 120},
+        ]
+
+        # Page 1: leaderless ToC page with exact 55/100 prefixes
+        # Page 2: leaderless ToC page with exact 99/180 prefixes
+        # Page 3: control page with 54/100 prefixes (0.54 < 0.55) -> must NOT be flagged
+        # Page 20: body page containing its own full title + unrelated lines -> must NOT be flagged
+        page_texts = {
+            1: [*prefixes_55, "Ghi chu phu luc mot"],
+            2: [*prefixes_99, "Ghi chu phu luc hai"],
+            3: [p[:54] for p in prefixes_55] + ["Ghi chu khong dat nguong"],
+            20: [titles_100[0], "Van ban than bai dong mot", "Van ban than bai dong hai"],
+        }
+
+        def _bruteforce_toc(p_texts: dict[int, list[str]], ents: list[dict], local_window: int = 2) -> set[int]:
+            far_margin = max(3, int(local_window))
+            distinct: list[tuple[str, int]] = []
+            seen: set[str] = set()
+            for e in ents:
+                ct = clean_title(str(e.get("title", "")))
+                if len(ct) < 4:
+                    continue
+                f = strip_vietnamese_diacritics(ct)
+                if not f or f in seen:
+                    continue
+                seen.add(f)
+                distinct.append((ct, int(e.get("page", 1))))
+            out: set[int] = set()
+            for pnum, lns in p_texts.items():
+                if any(_TOC_HEADER_RE.match(ln) for ln in lns[:4]):
+                    out.add(pnum)
+                    continue
+                if len(lns) >= 4 and sum(1 for ln in lns if _DOT_LEADER_RE.search(ln)) >= 3:
+                    out.add(pnum)
+                    continue
+                if len(distinct) >= 3 and len(lns) >= 3:
+                    top_lns = lns[:40]
+                    matched = 0
+                    for atitle, exp_pg in distinct:
+                        if abs(exp_pg - pnum) <= far_margin:
+                            continue
+                        if any(_line_similarity(atitle, ln) >= 0.80 for ln in top_lns):
+                            matched += 1
+                            if matched >= 3:
+                                out.add(pnum)
+                                break
+            return out
+
+        expected_toc = _bruteforce_toc(page_texts, entries, local_window=2)
+        actual_toc = _identify_outline_toc_pages(page_texts, entries, local_window=2)
+        assert expected_toc == {1, 2}
+        assert actual_toc == expected_toc
+
+
+class TestV142MultiVolumeTocAndVersoRectoColumns:
+    """T011 (US3 / QA-028): Multi-volume/multi-page ToC parsing, --volume filtering,
+    bounded <=2-line wrap guards, and verso/recto-invariant 1-3 column splitting.
+    """
+
+    def test_multivolume_multipage_1box_2box_3box_parsing_and_anti_false_splits(self) -> None:
+        import ocr_chunk_worker
+
+        # Direct parser helper verification
+        assert ocr_chunk_worker._normalize_volume_tag("I") == "I"
+        assert ocr_chunk_worker._normalize_volume_tag("(II)") == "II"
+        assert ocr_chunk_worker._normalize_volume_tag("[III]") == "III"
+        assert ocr_chunk_worker._normalize_volume_tag("Tập I") == "I"
+        assert ocr_chunk_worker._normalize_volume_tag("Vol. 2") == "II"
+        assert ocr_chunk_worker._normalize_volume_tag("1", allow_ocr_digits=True) == "I"
+        assert ocr_chunk_worker._normalize_volume_tag("11", allow_ocr_digits=True) == "II"
+        assert ocr_chunk_worker._normalize_volume_tag("ll", allow_ocr_digits=True) == "II"
+        assert ocr_chunk_worker._normalize_volume_tag("Il", allow_ocr_digits=True) == "II"
+        assert ocr_chunk_worker._normalize_volume_tag("rễ", allow_ocr_digits=True) is None
+        assert ocr_chunk_worker._normalize_volume_tag("2020", allow_ocr_digits=True) is None
+
+        assert ocr_chunk_worker._parse_toc_page_reference("155") == [{"page": "155", "volume": None}]
+        assert ocr_chunk_worker._parse_toc_page_reference(".454") == [{"page": "454", "volume": None}]
+        assert ocr_chunk_worker._parse_toc_page_reference("101 (I)") == [{"page": "101", "volume": "I"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("127 (II)") == [{"page": "127", "volume": "II"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("45 [III]") == [{"page": "45", "volume": "III"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("101 (Tập I)") == [{"page": "101", "volume": "I"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("101 (1)") == [{"page": "101", "volume": "I"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("127 (11)") == [{"page": "127", "volume": "II"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("127 (ll)") == [{"page": "127", "volume": "II"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("127 (Il)") == [{"page": "127", "volume": "II"}]
+        assert ocr_chunk_worker._parse_toc_page_reference("90, 99 (I)") == [
+            {"page": "90", "volume": "I"},
+            {"page": "99", "volume": "I"},
+        ]
+        assert ocr_chunk_worker._parse_toc_page_reference("141 (I), 1155 (II)") == [
+            {"page": "141", "volume": "I"},
+            {"page": "1155", "volume": "II"},
+        ]
+        assert ocr_chunk_worker._parse_toc_page_reference("Ba kích (rễ)") == []
+        assert ocr_chunk_worker._parse_toc_page_reference("3.5") == []
+        assert ocr_chunk_worker._parse_toc_page_reference("USD 50") == []
+        assert ocr_chunk_worker._parse_toc_page_reference("50%") == []
+        assert ocr_chunk_worker._parse_toc_page_reference("2020 - 2025") == []
+
+        assert ocr_chunk_worker._is_toc_page_ref_token("(I)") is True
+        assert ocr_chunk_worker._is_toc_page_ref_token("(II)") is True
+        assert ocr_chunk_worker._is_toc_page_ref_token("141 (I),") is True
+        assert ocr_chunk_worker._is_toc_page_ref_token("(rễ)") is False
+
+        # 1-box layout (single column, wide boxes + protected false-split strings)
+        one_box_rows = [
+            ("A phù dung 155", 60.0, 60.0, 520.0, 82.0, 0.96),
+            ("Bạch chỉ .454", 60.0, 100.0, 520.0, 122.0, 0.96),
+            ("Cam thảo 101 (I)", 60.0, 140.0, 520.0, 162.0, 0.96),
+            ("Dương quy 127 (II)", 60.0, 180.0, 520.0, 202.0, 0.96),
+            ("Hoàng kỳ 45 [III]", 60.0, 220.0, 520.0, 242.0, 0.96),
+            ("Sâm nam 101 (Tập I)", 60.0, 260.0, 520.0, 282.0, 0.96),
+            ("Quế chi 101 (1)", 60.0, 300.0, 520.0, 322.0, 0.95),
+            ("Gừng gió 127 (11)", 60.0, 340.0, 520.0, 362.0, 0.95),
+            ("Nghệ đen 127 (ll)", 60.0, 380.0, 520.0, 402.0, 0.95),
+            ("Hồi hương 127 (Il)", 60.0, 420.0, 520.0, 442.0, 0.95),
+            ("Ba kích (rễ) 90, 99 (I)", 60.0, 460.0, 520.0, 482.0, 0.96),
+            ("Ba kích (rễ) 141 (I), 1155 (II)", 60.0, 500.0, 520.0, 522.0, 0.96),
+            ("Cây thuốc quý 1950 (II)", 60.0, 540.0, 520.0, 562.0, 0.96),
+            # Protected rows (far apart vertically so they don't stitch into each other)
+            ("Ba kích (rễ)", 60.0, 650.0, 420.0, 672.0, 0.95),
+            ("Mục 3.5", 60.0, 740.0, 420.0, 762.0, 0.95),
+            ("Giá USD 50", 60.0, 830.0, 420.0, 852.0, 0.95),
+            ("Tỷ lệ 50%", 60.0, 920.0, 420.0, 942.0, 0.95),
+            ("Lịch sử 1950", 60.0, 1010.0, 420.0, 1032.0, 0.95),
+            ("Kế hoạch 2020 - 2025", 60.0, 1100.0, 420.0, 1122.0, 0.95),
+        ]
+        lines_1b, cols_1b = ocr_chunk_worker._parse_toc_page_boxes(
+            one_box_rows, page_num=1, img_width=1000.0, img_height=1400.0
+        )
+        assert cols_1b == 1
+        by_raw_1b = {ln["raw_line"]: ln for ln in lines_1b}
+        assert (by_raw_1b["A phù dung 155"]["title"], by_raw_1b["A phù dung 155"]["printed_page"]) == ("A phù dung", "155")
+        assert by_raw_1b["Bạch chỉ .454"]["printed_page"] == "454"
+        assert by_raw_1b["Cam thảo 101 (I)"]["page_refs"] == [{"page": "101", "volume": "I"}]
+        assert by_raw_1b["Dương quy 127 (II)"]["page_refs"] == [{"page": "127", "volume": "II"}]
+        assert by_raw_1b["Hoàng kỳ 45 [III]"]["page_refs"] == [{"page": "45", "volume": "III"}]
+        assert by_raw_1b["Sâm nam 101 (Tập I)"]["page_refs"] == [{"page": "101", "volume": "I"}]
+        assert by_raw_1b["Quế chi 101 (1)"]["page_refs"] == [{"page": "101", "volume": "I"}]
+        assert by_raw_1b["Gừng gió 127 (11)"]["page_refs"] == [{"page": "127", "volume": "II"}]
+        assert by_raw_1b["Nghệ đen 127 (ll)"]["page_refs"] == [{"page": "127", "volume": "II"}]
+        assert by_raw_1b["Hồi hương 127 (Il)"]["page_refs"] == [{"page": "127", "volume": "II"}]
+        assert by_raw_1b["Ba kích (rễ) 90, 99 (I)"]["title"] == "Ba kích (rễ)"
+        assert by_raw_1b["Ba kích (rễ) 90, 99 (I)"]["printed_page"] == "90"
+        assert by_raw_1b["Ba kích (rễ) 90, 99 (I)"]["page_refs"] == [
+            {"page": "90", "volume": "I"},
+            {"page": "99", "volume": "I"},
+        ]
+        assert by_raw_1b["Ba kích (rễ) 141 (I), 1155 (II)"]["title"] == "Ba kích (rễ)"
+        assert by_raw_1b["Ba kích (rễ) 141 (I), 1155 (II)"]["page_refs"] == [
+            {"page": "141", "volume": "I"},
+            {"page": "1155", "volume": "II"},
+        ]
+        assert by_raw_1b["Cây thuốc quý 1950 (II)"]["title"] == "Cây thuốc quý"
+        assert by_raw_1b["Cây thuốc quý 1950 (II)"]["page_refs"] == [{"page": "1950", "volume": "II"}]
+
+        for protected_line in (
+            "Ba kích (rễ)",
+            "Mục 3.5",
+            "Giá USD 50",
+            "Tỷ lệ 50%",
+            "Lịch sử 1950",
+            "Kế hoạch 2020 - 2025",
+        ):
+            assert by_raw_1b[protected_line]["title"] == protected_line
+            assert by_raw_1b[protected_line]["printed_page"] is None
+            assert by_raw_1b[protected_line]["page_refs"] == []
+
+        # 2-box single-column layout -> MUST NOT fake-split 1->2 columns!
+        two_box_rows = [
+            ("A phù dung", 80.0, 100.0, 320.0, 124.0, 0.96),
+            ("101 (I)", 680.0, 100.0, 770.0, 124.0, 0.96),
+            ("Bạch chỉ", 80.0, 145.0, 310.0, 169.0, 0.95),
+            ("127 (II)", 680.0, 145.0, 780.0, 169.0, 0.95),
+            ("Cam thảo", 80.0, 190.0, 310.0, 214.0, 0.96),
+            ("90, 99 (I)", 670.0, 190.0, 790.0, 214.0, 0.96),
+            ("Ba kích (rễ)", 80.0, 235.0, 340.0, 259.0, 0.97),
+            ("141 (I), 1155 (II)", 640.0, 235.0, 840.0, 259.0, 0.97),
+            ("Đương quy", 80.0, 280.0, 310.0, 304.0, 0.96),
+            (".454", 710.0, 280.0, 770.0, 304.0, 0.96),
+        ]
+        lines_2b, cols_2b = ocr_chunk_worker._parse_toc_page_boxes(
+            two_box_rows, page_num=1, img_width=1000.0, img_height=1200.0
+        )
+        assert cols_2b == 1
+        assert [(ln["title"], ln["printed_page"], ln["page_refs"]) for ln in lines_2b] == [
+            ("A phù dung", "101", [{"page": "101", "volume": "I"}]),
+            ("Bạch chỉ", "127", [{"page": "127", "volume": "II"}]),
+            ("Cam thảo", "90", [{"page": "90", "volume": "I"}, {"page": "99", "volume": "I"}]),
+            ("Ba kích (rễ)", "141", [{"page": "141", "volume": "I"}, {"page": "1155", "volume": "II"}]),
+            ("Đương quy", "454", [{"page": "454", "volume": None}]),
+        ]
+
+        # 3-box single-column layout (title | page | (vol) or title | ref1, | ref2) -> 0 fake 1->2 splits!
+        three_box_rows = [
+            ("A phù dung", 80.0, 100.0, 320.0, 124.0, 0.96),
+            ("101", 680.0, 100.0, 725.0, 124.0, 0.96),
+            ("(I)", 735.0, 100.0, 775.0, 124.0, 0.96),
+            ("Bạch chỉ", 80.0, 145.0, 310.0, 169.0, 0.95),
+            ("127", 680.0, 145.0, 725.0, 169.0, 0.95),
+            ("(11)", 735.0, 145.0, 785.0, 169.0, 0.95),
+            ("Cam thảo", 80.0, 190.0, 310.0, 214.0, 0.96),
+            ("45", 680.0, 190.0, 715.0, 214.0, 0.96),
+            ("[III]", 725.0, 190.0, 785.0, 214.0, 0.96),
+            ("Ba kích (rễ)", 80.0, 235.0, 340.0, 259.0, 0.97),
+            ("141 (I),", 640.0, 235.0, 735.0, 259.0, 0.97),
+            ("1155 (II)", 745.0, 235.0, 845.0, 259.0, 0.97),
+        ]
+        lines_3b, cols_3b = ocr_chunk_worker._parse_toc_page_boxes(
+            three_box_rows, page_num=1, img_width=1000.0, img_height=1200.0
+        )
+        assert cols_3b == 1
+        assert [(ln["title"], ln["printed_page"], ln["page_refs"]) for ln in lines_3b] == [
+            ("A phù dung", "101", [{"page": "101", "volume": "I"}]),
+            ("Bạch chỉ", "127", [{"page": "127", "volume": "II"}]),
+            ("Cam thảo", "45", [{"page": "45", "volume": "III"}]),
+            ("Ba kích (rễ)", "141", [{"page": "141", "volume": "I"}, {"page": "1155", "volume": "II"}]),
+        ]
+
+    def test_volume_filtering_cache_isolation_and_cli_validation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import ocr_chunk_worker
+
+        pdf_path = tmp_path / "multivol_toc.pdf"
+        doc = pymupdf.open()
+        doc.new_page(width=595, height=842)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        ocr_calls = {"count": 0}
+
+        def mock_box_ocr(_png: bytes, band: str, _pnum: int):
+            if band != "full":
+                return []
+            ocr_calls["count"] += 1
+            return [
+                ("A", 80.0, 80.0, 110.0, 104.0, 0.97),
+                ("A phù dung 101 (I)", 80.0, 125.0, 480.0, 149.0, 0.96),
+                ("Bạch chỉ 127 (II)", 80.0, 170.0, 480.0, 194.0, 0.96),
+                ("Cam thảo 90, 99 (I)", 80.0, 215.0, 480.0, 239.0, 0.96),
+                ("Ba kích (rễ) 141 (I), 1155 (II)", 80.0, 260.0, 520.0, 284.0, 0.97),
+            ]
+
+        cache_dir = tmp_path / "vol_cache"
+
+        # 1. Unfiltered run (legacy cache stem, no _v suffix)
+        draft_all = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1",
+            out_path=tmp_path / "draft_all.json",
+            dpi=180,
+            ocr_lang="latin",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert ocr_calls["count"] == 1
+        assert draft_all["target_volume"] is None
+        assert draft_all["filtered_other_volume_count"] == 0
+        assert [ln["title"] for ln in draft_all["toc_draft_lines"]] == [
+            "A",
+            "A phù dung",
+            "Bạch chỉ",
+            "Cam thảo",
+            "Ba kích (rễ)",
+        ]
+        unfiltered_caches = [p.name for p in cache_dir.glob("*.json")]
+        assert len(unfiltered_caches) == 1
+        assert "_v" not in unfiltered_caches[0]
+
+        # 2. Target Volume I run: MUST NOT hit unfiltered cache; creates isolated _vI cache!
+        draft_v1 = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1",
+            out_path=tmp_path / "draft_v1.json",
+            dpi=180,
+            ocr_lang="latin",
+            target_volume="I",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert ocr_calls["count"] == 2
+        assert draft_v1["target_volume"] == "I"
+        assert draft_v1["filtered_other_volume_count"] == 1
+        assert [(ln["title"], ln["printed_page"]) for ln in draft_v1["toc_draft_lines"]] == [
+            ("A", None),
+            ("A phù dung", "101"),
+            ("Cam thảo", "90"),
+            ("Ba kích (rễ)", "141"),
+        ]
+        # Dual-volume entry keeps FULL original page_refs for traceability
+        ba_kich_v1 = [ln for ln in draft_v1["toc_draft_lines"] if ln["title"] == "Ba kích (rễ)"][0]
+        assert ba_kich_v1["page_refs"] == [
+            {"page": "141", "volume": "I"},
+            {"page": "1155", "volume": "II"},
+        ]
+        v1_caches = [p.name for p in cache_dir.glob("*_vI.json")]
+        assert len(v1_caches) == 1
+
+        # Re-running Volume I hits _vI cache with 0 new OCR calls
+        draft_v1_cached = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1",
+            out_path=tmp_path / "draft_v1_cached.json",
+            dpi=180,
+            ocr_lang="latin",
+            target_volume="Tập 1",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert ocr_calls["count"] == 2
+        assert draft_v1_cached == draft_v1
+
+        # 3. Target Volume II selects 1155 on dual-volume entry & drops Vol-I-only entries
+        draft_v2 = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1",
+            out_path=tmp_path / "draft_v2.json",
+            dpi=180,
+            ocr_lang="latin",
+            target_volume="II",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert draft_v2["target_volume"] == "II"
+        assert draft_v2["filtered_other_volume_count"] == 2
+        assert [(ln["title"], ln["printed_page"]) for ln in draft_v2["toc_draft_lines"]] == [
+            ("A", None),
+            ("Bạch chỉ", "127"),
+            ("Ba kích (rễ)", "1155"),
+        ]
+        ba_kich_v2 = [ln for ln in draft_v2["toc_draft_lines"] if ln["title"] == "Ba kích (rễ)"][0]
+        assert ba_kich_v2["page_refs"] == [
+            {"page": "141", "volume": "I"},
+            {"page": "1155", "volume": "II"},
+        ]
+
+        # 4. CLI --mode toc --volume I (hits _vI cache cleanly without touching RapidOCR!)
+        cli_out = tmp_path / "cli_v1.json"
+        rc_ok = ocr_chunk_worker.main(
+            [
+                "--pdf",
+                str(pdf_path),
+                "--pages",
+                "1",
+                "--mode",
+                "toc",
+                "--volume",
+                "I",
+                "--cache-dir",
+                str(cache_dir),
+                "--out",
+                str(cli_out),
+            ]
+        )
+        assert rc_ok == 0
+        cli_summary = json.loads(capsys.readouterr().out)
+        assert cli_summary["status"] == "OK"
+        assert cli_summary["target_volume"] == "I"
+        assert cli_summary["filtered_other_volume_count"] == 1
+
+        # 5. Invalid --volume foo -> Exit Code 2 (INVALID_INPUT)
+        rc_bad = ocr_chunk_worker.main(
+            [
+                "--pdf",
+                str(pdf_path),
+                "--pages",
+                "1",
+                "--mode",
+                "toc",
+                "--volume",
+                "foo",
+                "--cache-dir",
+                str(cache_dir),
+                "--out",
+                str(tmp_path / "cli_bad.json"),
+            ]
+        )
+        assert rc_bad == 2
+        bad_summary = json.loads(capsys.readouterr().out)
+        assert bad_summary["status"] == "ERROR"
+        assert bad_summary["error_code"] == "INVALID_INPUT"
+        assert bad_summary["exit_code"] == 2
+
+    def test_target_volume_accepts_ocr_vertical_strokes_preserves_arabic_and_rejects_invalid(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import ocr_chunk_worker
+
+        pdf_path = tmp_path / "multivol_ocr_tags.pdf"
+        doc = pymupdf.open()
+        doc.new_page(width=595, height=842)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        ocr_calls = {"count": 0}
+
+        def mock_box_ocr(_png: bytes, band: str, _pnum: int):
+            if band != "full":
+                return []
+            ocr_calls["count"] += 1
+            return [
+                ("A phù dung 101 (I)", 80.0, 100.0, 480.0, 124.0, 0.96),
+                ("Bạch chỉ 127 (II)", 80.0, 145.0, 480.0, 169.0, 0.96),
+                ("Ba kích (rễ) 141 (I), 1155 (II)", 80.0, 190.0, 520.0, 214.0, 0.97),
+                ("Đinh lăng 250 (XI)", 80.0, 235.0, 480.0, 259.0, 0.96),
+            ]
+
+        cache_dir = tmp_path / "ocr_vol_cache"
+
+        # 1. Vertical-stroke OCR misread "l" -> normalized to "I"
+        draft_l = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1",
+            out_path=tmp_path / "draft_l.json",
+            dpi=180,
+            ocr_lang="latin",
+            target_volume="l",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert draft_l["target_volume"] == "I"
+        assert draft_l["filtered_other_volume_count"] == 2
+        assert [(ln["title"], ln["printed_page"]) for ln in draft_l["toc_draft_lines"]] == [
+            ("A phù dung", "101"),
+            ("Ba kích (rễ)", "141"),
+        ]
+        assert len(list(cache_dir.glob("*_vI.json"))) == 1
+
+        # 2. Vertical-stroke OCR misread "Il" -> normalized to "II"
+        draft_il = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1",
+            out_path=tmp_path / "draft_il.json",
+            dpi=180,
+            ocr_lang="latin",
+            target_volume="Il",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert draft_il["target_volume"] == "II"
+        assert draft_il["filtered_other_volume_count"] == 2
+        assert [(ln["title"], ln["printed_page"]) for ln in draft_il["toc_draft_lines"]] == [
+            ("Bạch chỉ", "127"),
+            ("Ba kích (rễ)", "1155"),
+        ]
+        assert len(list(cache_dir.glob("*_vII.json"))) == 1
+
+        # 3. Arabic 1..20 preserved over OCR-digit interpretation ("11" -> "XI", NOT "II")
+        draft_11 = ocr_chunk_worker.run_ocr_toc_draft(
+            pdf_path=pdf_path,
+            pages_spec="1",
+            out_path=tmp_path / "draft_11.json",
+            dpi=180,
+            ocr_lang="latin",
+            target_volume="11",
+            cache_dir=cache_dir,
+            ocr_box_fn=mock_box_ocr,
+        )
+        assert draft_11["target_volume"] == "XI"
+        assert draft_11["filtered_other_volume_count"] == 3
+        assert [(ln["title"], ln["printed_page"]) for ln in draft_11["toc_draft_lines"]] == [
+            ("Đinh lăng", "250"),
+        ]
+        assert len(list(cache_dir.glob("*_vXI.json"))) == 1
+        assert ocr_calls["count"] == 3
+
+        # 4. CLI --volume accepts "l" -> "I", "Il" -> "II", "11" -> "XI" (hitting isolated caches)
+        for raw_flag, expected_vol, expected_filtered in (
+            ("l", "I", 2),
+            ("Il", "II", 2),
+            ("11", "XI", 3),
+        ):
+            rc_ok = ocr_chunk_worker.main(
+                [
+                    "--pdf",
+                    str(pdf_path),
+                    "--pages",
+                    "1",
+                    "--mode",
+                    "toc",
+                    "--volume",
+                    raw_flag,
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--out",
+                    str(tmp_path / f"cli_{expected_vol}.json"),
+                ]
+            )
+            assert rc_ok == 0
+            summary = json.loads(capsys.readouterr().out)
+            assert summary["status"] == "OK"
+            assert summary["target_volume"] == expected_vol
+            assert summary["filtered_other_volume_count"] == expected_filtered
+
+        # 5. Invalid volume tag "foo" -> ValueError in API and Exit Code 2 (INVALID_INPUT) in CLI
+        with pytest.raises(ValueError):
+            ocr_chunk_worker.run_ocr_toc_draft(
+                pdf_path=pdf_path,
+                pages_spec="1",
+                out_path=tmp_path / "draft_bad.json",
+                dpi=180,
+                ocr_lang="latin",
+                target_volume="foo",
+                cache_dir=cache_dir,
+                ocr_box_fn=mock_box_ocr,
+            )
+
+        rc_bad = ocr_chunk_worker.main(
+            [
+                "--pdf",
+                str(pdf_path),
+                "--pages",
+                "1",
+                "--mode",
+                "toc",
+                "--volume",
+                "foo",
+                "--cache-dir",
+                str(cache_dir),
+                "--out",
+                str(tmp_path / "cli_bad_ocr_tag.json"),
+            ]
+        )
+        assert rc_bad == 2
+        bad_summary = json.loads(capsys.readouterr().out)
+        assert bad_summary["status"] == "ERROR"
+        assert bad_summary["error_code"] == "INVALID_INPUT"
+        assert bad_summary["exit_code"] == 2
+
+    def test_bounded_two_line_wrap_guard_letter_headers_orphans_numbered_and_year_wraps(self) -> None:
+        import ocr_chunk_worker
+
+        boxes = [
+            # 1. Standalone letter headers (A, I, V, Vần A): MUST emit standalone, NEVER drop I/V as Roman page refs!
+            ("A", 60.0, 50.0, 85.0, 72.0, 0.98),
+            ("A phù dung 101 (I)", 60.0, 82.0, 420.0, 104.0, 0.96),
+            ("I", 60.0, 114.0, 75.0, 136.0, 0.98),
+            ("Ich mẫu 112 (I)", 60.0, 146.0, 420.0, 168.0, 0.96),
+            ("V", 60.0, 178.0, 82.0, 200.0, 0.98),
+            ("Vần A", 60.0, 210.0, 140.0, 232.0, 0.98),
+            ("Vông nem 205 (I)", 60.0, 242.0, 420.0, 264.0, 0.96),
+            # 2. Four consecutive pageless lines followed by a paged line: NEVER merge > 2 lines into one entry!
+            ("Dòng không trang một", 60.0, 310.0, 380.0, 332.0, 0.94),
+            ("Dòng không trang hai", 60.0, 340.0, 380.0, 362.0, 0.94),
+            ("Dòng không trang ba", 60.0, 370.0, 380.0, 392.0, 0.94),
+            ("Dòng không trang bốn", 60.0, 400.0, 380.0, 422.0, 0.94),
+            ("tiếp dòng năm 301 (I)", 60.0, 430.0, 420.0, 452.0, 0.95),
+            # 3. Bare orphan page-ref tokens MUST be dropped AND flush pending!
+            ("Dòng trước số mồ côi", 60.0, 500.0, 380.0, 522.0, 0.94),
+            ("155", 60.0, 530.0, 110.0, 552.0, 0.94),
+            ("101 (I)", 60.0, 560.0, 150.0, 582.0, 0.94),
+            ("Cây sau số mồ côi 315 (I)", 60.0, 590.0, 420.0, 612.0, 0.95),
+            # 4. New numbered/structural item flushes previous pending; legitimate 2-line & 2020-2025 wraps stitch!
+            ("Dòng lửng trước mục số", 60.0, 660.0, 380.0, 682.0, 0.94),
+            ("1. Cây thuốc quý miền núi 400 (I)", 60.0, 690.0, 450.0, 712.0, 0.95),
+            ("Chiến lược phát triển dược liệu giai đoạn", 60.0, 750.0, 450.0, 772.0, 0.95),
+            ("2020 - 2025 ..... 420", 60.0, 780.0, 450.0, 802.0, 0.95),
+            # 5. Row ending with unsplit page/volume hint MUST NOT swallow next row!
+            ("Cây thuốc quý 101 (tập đặc biệt)", 60.0, 850.0, 450.0, 872.0, 0.94),
+            ("Xuyên khung 510 (I)", 60.0, 880.0, 420.0, 902.0, 0.96),
+        ]
+        lines, col_count = ocr_chunk_worker._parse_toc_page_boxes(
+            boxes, page_num=1, img_width=1000.0, img_height=1200.0
+        )
+        assert col_count == 1
+        pairs = [(ln["title"], ln["printed_page"]) for ln in lines]
+        assert pairs == [
+            ("A", None),
+            ("A phù dung", "101"),
+            ("I", None),
+            ("Ich mẫu", "112"),
+            ("V", None),
+            ("Vần A", None),
+            ("Vông nem", "205"),
+            ("Dòng không trang một", None),
+            ("Dòng không trang hai", None),
+            ("Dòng không trang ba", None),
+            ("Dòng không trang bốn tiếp dòng năm", "301"),
+            ("Dòng trước số mồ côi", None),
+            ("Cây sau số mồ côi", "315"),
+            ("Dòng lửng trước mục số", None),
+            ("1. Cây thuốc quý miền núi", "400"),
+            ("Chiến lược phát triển dược liệu giai đoạn 2020 - 2025", "420"),
+            ("Cây thuốc quý 101 (tập đặc biệt)", None),
+            ("Xuyên khung", "510"),
+        ]
+
+    def test_verso_left_shifted_and_recto_right_shifted_three_column_index_splits(self) -> None:
+        import ocr_chunk_worker
+
+        # Verso page: content heavily left-shifted into [30..780] on 1000 px page (wide right binding margin!)
+        # Col 0: [30..205], Gutter 1: [205..230] (mid=217.5 < 0.22*1000!),
+        # Col 1: [230..495], Gutter 2: [495..520] (mid=507.5),
+        # Col 2: [520..780]. Each row uses 2 boxes (title + multi-volume ref) to also verify anti-false-split!
+        verso_boxes = [
+            # Column 0
+            ("A phù dung", 30.0, 100.0, 145.0, 122.0, 0.96),
+            ("101 (I)", 155.0, 100.0, 205.0, 122.0, 0.96),
+            ("Áo cối", 30.0, 140.0, 140.0, 162.0, 0.96),
+            ("105 (I)", 155.0, 140.0, 205.0, 162.0, 0.96),
+            ("Ấu tẩu", 30.0, 180.0, 140.0, 202.0, 0.96),
+            ("110 (II)", 155.0, 180.0, 205.0, 202.0, 0.96),
+            # Column 1
+            ("Ba kích (rễ)", 230.0, 100.0, 385.0, 122.0, 0.96),
+            ("141 (I), 1155 (II)", 395.0, 100.0, 495.0, 122.0, 0.96),
+            ("Bạch chỉ", 230.0, 140.0, 370.0, 162.0, 0.96),
+            ("127 (II)", 435.0, 140.0, 495.0, 162.0, 0.96),
+            ("Bạc hà", 230.0, 180.0, 360.0, 202.0, 0.96),
+            ("90, 99 (I)", 420.0, 180.0, 495.0, 202.0, 0.96),
+            # Column 2
+            ("Cam thảo", 520.0, 100.0, 660.0, 122.0, 0.96),
+            ("201 (I)", 720.0, 100.0, 780.0, 122.0, 0.96),
+            ("Cát căn", 520.0, 140.0, 650.0, 162.0, 0.96),
+            ("215 (I)", 720.0, 140.0, 780.0, 162.0, 0.96),
+            ("Cúc hoa", 520.0, 180.0, 650.0, 202.0, 0.96),
+            ("230 (II)", 720.0, 180.0, 780.0, 202.0, 0.96),
+        ]
+        v_lines, v_cols = ocr_chunk_worker._parse_toc_page_boxes(
+            verso_boxes, page_num=10, img_width=1000.0, img_height=1400.0
+        )
+        assert v_cols == 3
+        assert [(ln["column"], ln["title"], ln["printed_page"]) for ln in v_lines] == [
+            (0, "A phù dung", "101"),
+            (0, "Áo cối", "105"),
+            (0, "Ấu tẩu", "110"),
+            (1, "Ba kích (rễ)", "141"),
+            (1, "Bạch chỉ", "127"),
+            (1, "Bạc hà", "90"),
+            (2, "Cam thảo", "201"),
+            (2, "Cát căn", "215"),
+            (2, "Cúc hoa", "230"),
+        ]
+
+        # Recto page: content heavily right-shifted into [220..970] on 1000 px page (wide left binding margin!)
+        # Col 0: [220..480], Gutter 1: [480..505] (mid=492.5),
+        # Col 1: [505..770], Gutter 2: [770..795] (mid=782.5 > 0.78*1000!),
+        # Col 2: [795..970].
+        recto_boxes = [
+            # Column 0
+            ("Dành dành", 220.0, 100.0, 360.0, 122.0, 0.96),
+            ("301 (I)", 420.0, 100.0, 480.0, 122.0, 0.96),
+            ("Dâm bụt", 220.0, 140.0, 355.0, 162.0, 0.96),
+            ("309 (I)", 420.0, 140.0, 480.0, 162.0, 0.96),
+            ("Dẻ gai", 220.0, 180.0, 350.0, 202.0, 0.96),
+            ("318 (II)", 420.0, 180.0, 480.0, 202.0, 0.96),
+            # Column 1
+            ("Đảng sâm", 505.0, 100.0, 650.0, 122.0, 0.96),
+            ("401 (I)", 710.0, 100.0, 770.0, 122.0, 0.96),
+            ("Đinh lăng", 505.0, 140.0, 650.0, 162.0, 0.96),
+            ("412 (I)", 710.0, 140.0, 770.0, 162.0, 0.96),
+            ("Đương quy", 505.0, 180.0, 655.0, 202.0, 0.96),
+            ("425 (II)", 710.0, 180.0, 770.0, 202.0, 0.96),
+            # Column 2
+            ("Gừng", 795.0, 100.0, 895.0, 122.0, 0.96),
+            ("501 (I)", 910.0, 100.0, 970.0, 122.0, 0.96),
+            ("Gấc", 795.0, 140.0, 890.0, 162.0, 0.96),
+            ("510 (I)", 910.0, 140.0, 970.0, 162.0, 0.96),
+            ("Gắm", 795.0, 180.0, 890.0, 202.0, 0.96),
+            ("520 (II)", 910.0, 180.0, 970.0, 202.0, 0.96),
+        ]
+        r_lines, r_cols = ocr_chunk_worker._parse_toc_page_boxes(
+            recto_boxes, page_num=11, img_width=1000.0, img_height=1400.0
+        )
+        assert r_cols == 3
+        assert [(ln["column"], ln["title"], ln["printed_page"]) for ln in r_lines] == [
+            (0, "Dành dành", "301"),
+            (0, "Dâm bụt", "309"),
+            (0, "Dẻ gai", "318"),
+            (1, "Đảng sâm", "401"),
+            (1, "Đinh lăng", "412"),
+            (1, "Đương quy", "425"),
+            (2, "Gừng", "501"),
+            (2, "Gấc", "510"),
+            (2, "Gắm", "520"),
+        ]
+
+    def test_bare_multi_ref_orphan_rows_dropped_and_flush_pending_preserving_letter_headers_and_valid_rows(
+        self,
+    ) -> None:
+        """T021 (FR-009): Bare multi-volume, semicolon-separated, and Roman-list orphan ref rows
+        (1-box or multi-box) MUST return printed_page=None early in _split_toc_row_title_and_page_refs,
+        hit the orphan drop guard in _parse_toc_page_boxes, and flush any pending line untouched —
+        while standalone uppercase letter headers (I, V, X) still hit _STANDALONE_LETTER_HEADER_RE first
+        and legitimate title + multi-ref rows still parse cleanly.
+        """
+        import ocr_chunk_worker
+
+        # 1. Direct _split_toc_row_title_and_page_refs checks on bare multi-ref rows (1-box & multi-box)
+        bare_rows = [
+            ("141 (I), 1155 (II)", [{"text": "141 (I), 1155 (II)", "x0": 60.0, "x1": 240.0}]),
+            (
+                "141 (I), 1155 (II)",
+                [
+                    {"text": "141 (I),", "x0": 60.0, "x1": 150.0},
+                    {"text": "1155 (II)", "x0": 165.0, "x1": 260.0},
+                ],
+            ),
+            (
+                "141 (I), 1155 (II)",
+                [
+                    {"text": "141", "x0": 60.0, "x1": 100.0},
+                    {"text": "(I),", "x0": 110.0, "x1": 145.0},
+                    {"text": "1155", "x0": 160.0, "x1": 210.0},
+                    {"text": "(II)", "x0": 220.0, "x1": 260.0},
+                ],
+            ),
+            ("90; 99 (I)", [{"text": "90; 99 (I)", "x0": 60.0, "x1": 180.0}]),
+            (
+                "90; 99 (I)",
+                [
+                    {"text": "90;", "x0": 60.0, "x1": 95.0},
+                    {"text": "99 (I)", "x0": 110.0, "x1": 180.0},
+                ],
+            ),
+            ("iv, 12", [{"text": "iv, 12", "x0": 60.0, "x1": 140.0}]),
+            (
+                "iv, 12",
+                [
+                    {"text": "iv,", "x0": 60.0, "x1": 90.0},
+                    {"text": "12", "x0": 105.0, "x1": 140.0},
+                ],
+            ),
+            ("141 (I),", [{"text": "141 (I),", "x0": 60.0, "x1": 145.0}]),
+        ]
+        for expected_raw, row_boxes in bare_rows:
+            title, pg, raw_line, refs = ocr_chunk_worker._split_toc_row_title_and_page_refs(row_boxes)
+            assert (title, pg, raw_line, refs) == (expected_raw, None, expected_raw, [])
+
+        # Standalone uppercase letter headers I, V, X return printed_page=None with intact title
+        for letter in ("I", "V", "X"):
+            title, pg, raw_line, refs = ocr_chunk_worker._split_toc_row_title_and_page_refs(
+                [{"text": letter, "x0": 60.0, "x1": 80.0}]
+            )
+            assert (title, pg, raw_line, refs) == (letter, None, letter, [])
+
+        # Valid title + multi-ref rows still parse cleanly
+        t1, p1, _r1, refs1 = ocr_chunk_worker._split_toc_row_title_and_page_refs(
+            [{"text": "Ba kích (rễ) 141 (I), 1155 (II)", "x0": 60.0, "x1": 460.0}]
+        )
+        assert (t1, p1, refs1) == (
+            "Ba kích (rễ)",
+            "141",
+            [{"page": "141", "volume": "I"}, {"page": "1155", "volume": "II"}],
+        )
+        t2, p2, _r2, refs2 = ocr_chunk_worker._split_toc_row_title_and_page_refs(
+            [
+                {"text": "Ba kích (rễ)", "x0": 60.0, "x1": 240.0},
+                {"text": "141 (I),", "x0": 310.0, "x1": 390.0},
+                {"text": "1155 (II)", "x0": 405.0, "x1": 495.0},
+            ]
+        )
+        assert (t2, p2, refs2) == (
+            "Ba kích (rễ)",
+            "141",
+            [{"page": "141", "volume": "I"}, {"page": "1155", "volume": "II"}],
+        )
+        t3, p3, _r3, refs3 = ocr_chunk_worker._split_toc_row_title_and_page_refs(
+            [{"text": "Cam thảo 90; 99 (I)", "x0": 60.0, "x1": 420.0}]
+        )
+        assert (t3, p3, refs3) == (
+            "Cam thảo",
+            "90",
+            [{"page": "90", "volume": "I"}, {"page": "99", "volume": "I"}],
+        )
+        t4, p4, _r4, refs4 = ocr_chunk_worker._split_toc_row_title_and_page_refs(
+            [{"text": "Lời nói đầu iv, 12", "x0": 60.0, "x1": 420.0}]
+        )
+        assert (t4, p4, refs4) == (
+            "Lời nói đầu",
+            "iv",
+            [{"page": "iv", "volume": None}, {"page": "12", "volume": None}],
+        )
+
+        # 2. End-to-end _parse_toc_page_boxes: standalone orphans AND orphans immediately after pending lines
+        boxes = [
+            # Standalone uppercase letter header I + valid paged row
+            ("I", 60.0, 50.0, 76.0, 72.0, 0.98),
+            ("Ích mẫu 112 (I)", 60.0, 80.0, 420.0, 102.0, 0.96),
+            # Standalone bare multi-ref orphan rows (no pending line before them) -> all dropped
+            ("141 (I), 1155 (II)", 60.0, 110.0, 240.0, 132.0, 0.95),
+            ("90; 99 (I)", 60.0, 140.0, 180.0, 162.0, 0.95),
+            ("iv, 12", 60.0, 170.0, 140.0, 192.0, 0.95),
+            ("141 (I),", 60.0, 200.0, 145.0, 222.0, 0.95),
+            ("1155 (II)", 160.0, 200.0, 255.0, 222.0, 0.95),
+            # Pending line immediately followed by 1-box "141 (I), 1155 (II)" -> flush pending untouched, drop orphan
+            ("Dòng chờ trước đa tập một hộp", 60.0, 260.0, 420.0, 282.0, 0.94),
+            ("141 (I), 1155 (II)", 60.0, 288.0, 240.0, 310.0, 0.94),
+            # Pending line immediately followed by 1-box "90; 99 (I)" -> flush pending untouched, drop orphan
+            ("Dòng chờ trước dấu chấm phẩy", 60.0, 340.0, 420.0, 362.0, 0.94),
+            ("90; 99 (I)", 60.0, 368.0, 180.0, 390.0, 0.94),
+            # Pending line immediately followed by 1-box "iv, 12" -> flush pending untouched, drop orphan
+            ("Dòng chờ trước La Mã phẩy", 60.0, 420.0, 420.0, 442.0, 0.94),
+            ("iv, 12", 60.0, 448.0, 140.0, 470.0, 0.94),
+            # Pending line immediately followed by 2-box ["141 (I),", "1155 (II)"] -> flush pending untouched, drop orphan
+            ("Dòng chờ trước đa tập hai hộp", 60.0, 500.0, 420.0, 522.0, 0.94),
+            ("141 (I),", 60.0, 528.0, 145.0, 550.0, 0.94),
+            ("1155 (II)", 160.0, 528.0, 255.0, 550.0, 0.94),
+            # Standalone uppercase letter headers V and X (including after a pending line) -> preserved!
+            ("Dòng chờ trước chữ cái V", 60.0, 580.0, 420.0, 602.0, 0.94),
+            ("V", 60.0, 608.0, 80.0, 630.0, 0.98),
+            ("Vông nem 205 (I)", 60.0, 638.0, 420.0, 660.0, 0.96),
+            ("X", 60.0, 668.0, 80.0, 690.0, 0.98),
+            # Valid title + multi-ref rows (1-box and 3-box) + legitimate 2-line wrap still parse cleanly
+            ("Xuyên khung", 60.0, 698.0, 220.0, 720.0, 0.96),
+            ("141 (I),", 300.0, 698.0, 385.0, 720.0, 0.96),
+            ("1155 (II)", 400.0, 698.0, 490.0, 720.0, 0.96),
+            ("Cây thuốc quý hiếm vùng núi cao", 60.0, 750.0, 440.0, 772.0, 0.95),
+            ("tây bắc 90; 99 (I)", 60.0, 778.0, 420.0, 800.0, 0.95),
+        ]
+        lines, col_count = ocr_chunk_worker._parse_toc_page_boxes(
+            boxes, page_num=2, img_width=1000.0, img_height=1800.0
+        )
+        assert col_count == 1
+        assert [(ln["title"], ln["printed_page"], ln["page_refs"]) for ln in lines] == [
+            ("I", None, []),
+            ("Ích mẫu", "112", [{"page": "112", "volume": "I"}]),
+            ("Dòng chờ trước đa tập một hộp", None, []),
+            ("Dòng chờ trước dấu chấm phẩy", None, []),
+            ("Dòng chờ trước La Mã phẩy", None, []),
+            ("Dòng chờ trước đa tập hai hộp", None, []),
+            ("Dòng chờ trước chữ cái V", None, []),
+            ("V", None, []),
+            ("Vông nem", "205", [{"page": "205", "volume": "I"}]),
+            ("X", None, []),
+            (
+                "Xuyên khung",
+                "141",
+                [{"page": "141", "volume": "I"}, {"page": "1155", "volume": "II"}],
+            ),
+            (
+                "Cây thuốc quý hiếm vùng núi cao tây bắc",
+                "90",
+                [{"page": "90", "volume": "I"}, {"page": "99", "volume": "I"}],
+            ),
+        ]
+
+
+
+
+
+
 
